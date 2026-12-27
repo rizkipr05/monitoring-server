@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "crates/shared",
+    "crates/backend",
+    "crates/agent",
+    "crates/frontend",
+]
+default-members = [
+    "crates/shared",
+    "crates/backend",
+    "crates/agent",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
