@@ -1,0 +1,15 @@
+[Unit]
+Description=PulseNode Rust Monitoring Agent
+After=network-online.target pulsenode-backend.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/rizky/Documents/monitoring-server
+EnvironmentFile=/home/rizky/Documents/monitoring-server/.env
+ExecStart=/home/rizky/Documents/monitoring-server/target/release/monitoring-agent --server-url ${MONITOR_SERVER_URL} --token ${MONITOR_AGENT_TOKEN} --interval ${MONITOR_INTERVAL_SECS}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

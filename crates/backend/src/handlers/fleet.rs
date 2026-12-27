@@ -1,5 +1,5 @@
 use crate::auth::{extract_bearer, require_admin, sha256_hex, verify_user_token};
-use crate::services::fleet_logic::compute_effective_status;
+use crate::services::fleet_logic::{compute_effective_status, gather_fleet_containers};
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -42,45 +42,75 @@ pub async fn ingest_telemetry(
         })?;
 
     let disk_percent = payload.disks.iter().map(|d| d.usage_percent).fold(0.0_f64, f64::max);
+    let disk_used_bytes: u64 = payload.disks.iter().map(|d| d.used_bytes).sum();
+    let disk_total_bytes: u64 = payload.disks.iter().map(|d| d.total_bytes).sum();
+    let os_label = format!(
+        "{} {}",
+        payload.os_name.as_deref().unwrap_or(""),
+        payload.os_version.as_deref().unwrap_or("")
+    )
+    .trim()
+    .to_string();
+    let now_time = Utc::now().format("%H:%M:%S").to_string();
 
     let _ = state.events_tx.send(WsBroadcastEvent::Telemetry {
         server_id: server.id,
         server_name: server.name.clone(),
+        hostname: payload.hostname.clone(),
+        os: if os_label.is_empty() { "Linux".to_string() } else { os_label },
+        cpu_cores: payload.cpu.cores_count,
         status: status.clone(),
         cpu_percent: payload.cpu.usage_percent as f64,
+        load_one: payload.cpu.load_avg.one,
         memory_percent: payload.memory.usage_percent,
+        memory_used_bytes: payload.memory.used_bytes,
+        memory_total_bytes: payload.memory.total_bytes,
         disk_percent,
+        disk_used_bytes,
+        disk_total_bytes,
         net_rx_bps: payload.network.rx_bytes_per_sec,
         net_tx_bps: payload.network.tx_bytes_per_sec,
         uptime_seconds: payload.uptime_seconds,
         containers_count: payload.containers.len(),
+        gpus: payload.gpus.clone(),
         recorded_at: payload.collected_at.clone(),
+        time: now_time,
     });
 
     if !new_alerts.is_empty() {
         let webhooks = state.db.list_enabled_webhooks().await.unwrap_or_default();
         for alert in new_alerts {
-            let _ = state.events_tx.send(WsBroadcastEvent::Alert {
-                server_id: server.id,
-                server_name: server.name.clone(),
-                metric_type: alert.metric_type.clone(),
-                severity: alert.severity.clone(),
-                message: alert.message.clone(),
-                created_at: Utc::now().to_rfc3339(),
-            });
+            if !alert.resolved {
+                let _ = state.events_tx.send(WsBroadcastEvent::Alert {
+                    server_id: server.id,
+                    server_name: server.name.clone(),
+                    metric_type: alert.metric_type.clone(),
+                    severity: alert.severity.clone(),
+                    message: alert.message.clone(),
+                    created_at: Utc::now().to_rfc3339(),
+                });
+            }
 
+            let text = crate::services::notifier::format_alert_message(
+                &server.name,
+                &alert.metric_type,
+                &alert.severity,
+                &alert.message,
+                alert.resolved,
+            );
             for target in &webhooks {
+                if !crate::services::notifier::should_notify_channel(target, &alert.metric_type, alert.resolved) {
+                    continue;
+                }
                 let client = state.http_client.clone();
-                let url = target.url.clone();
-                let kind = target.kind.clone();
-                let text = format!("[PulseNode][{}][{}] {}: {}", alert.severity.to_uppercase(), server.name, alert.metric_type, alert.message);
+                let db = state.db.clone();
+                let ch = target.clone();
+                let msg = text.clone();
                 tokio::spawn(async move {
-                    let body = match kind.as_str() {
-                        "slack" => serde_json::json!({ "text": text }),
-                        "discord" => serde_json::json!({ "content": text }),
-                        _ => serde_json::json!({ "source": "PulseNode", "message": text }),
-                    };
-                    let _ = client.post(url).json(&body).send().await;
+                    match crate::services::notifier::dispatch_notification(&client, &ch, &msg).await {
+                        Ok(_) => db.touch_webhook_triggered(ch.id).await,
+                        Err(e) => tracing::warn!("Notification dispatch failed for channel {}: {e}", ch.name),
+                    }
                 });
             }
         }
@@ -115,9 +145,17 @@ pub async fn overview(
             let m = &s.latest_metrics;
             let cpu = m.get("cpu_percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let mem = m.get("memory_percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let mem_used = m.get("memory_used_bytes").and_then(|v| v.as_i64()).unwrap_or(0);
+            let mem_total = m.get("memory_total_bytes").and_then(|v| v.as_i64()).or(s.total_memory_bytes).unwrap_or(0);
             let disk = m.get("disk_percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let disks = m.get("disks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let disk_used: i64 = disks.iter().filter_map(|d| d.get("used_bytes").and_then(|v| v.as_i64())).sum();
+            let disk_total: i64 = disks.iter().filter_map(|d| d.get("total_bytes").and_then(|v| v.as_i64())).sum();
             let rx = m.get("net_rx_bps").and_then(|v| v.as_i64()).unwrap_or(0);
             let tx = m.get("net_tx_bps").and_then(|v| v.as_i64()).unwrap_or(0);
+            let load_one = m.get("load_avg").and_then(|l| l.get("one")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let services = m.get("services").cloned().unwrap_or_else(|| serde_json::json!([]));
+            let gpus = m.get("gpus").cloned().unwrap_or_else(|| serde_json::json!([]));
             let os = format!("{} {}", s.os_name.as_deref().unwrap_or(""), s.os_version.as_deref().unwrap_or("")).trim().to_string();
 
             serde_json::json!({
@@ -134,10 +172,17 @@ pub async fn overview(
                 "last_seen_at": s.last_seen_at,
                 "last_seen_human": s.last_seen_at.as_deref().unwrap_or("Never"),
                 "cpu_percent": cpu,
+                "load_one": load_one,
                 "memory_percent": mem,
+                "memory_used_bytes": mem_used,
+                "memory_total_bytes": mem_total,
                 "disk_percent": disk,
+                "disk_used_bytes": disk_used,
+                "disk_total_bytes": disk_total,
                 "net_rx_bps": rx,
                 "net_tx_bps": tx,
+                "services": services,
+                "gpus": gpus,
                 "active_alerts_count": srv_alerts,
             })
         })
@@ -171,6 +216,10 @@ pub async fn overview(
         }))
         .collect();
 
+    let primary_id = servers.first().map(|s| s.id).unwrap_or(1);
+    let history = state.db.list_server_snapshots(primary_id, 24).await.unwrap_or_default();
+    let (_, _, fleet_containers) = gather_fleet_containers(&state).await;
+
     Ok(Json(serde_json::json!({
         "generated_at": Utc::now().to_rfc3339(),
         "backend": "rust-axum",
@@ -185,6 +234,8 @@ pub async fn overview(
         },
         "servers": mapped_servers,
         "alerts": mapped_alerts,
+        "history": history,
+        "containers": fleet_containers,
     })))
 }
 
@@ -212,6 +263,8 @@ pub async fn resources_view(
         let cpu = m.get("cpu_percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let mem = m.get("memory_percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let disk = m.get("disk_percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let gpus = m.get("gpus").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let gpu_pct = gpus.first().and_then(|g| g.get("usage_percent")).and_then(|v| v.as_f64()).unwrap_or(0.0);
         if disk > peak_disk { peak_disk = disk; }
         total_cores += s.cpu_cores.unwrap_or(0);
         total_memory_bytes += s.total_memory_bytes.unwrap_or(0);
@@ -235,7 +288,11 @@ pub async fn resources_view(
             "hostname": s.hostname,
             "load_avg": load_avg,
             "cpu_percent": cpu,
+            "gpu_percent": gpu_pct,
+            "gpus": gpus,
             "memory_percent": mem,
+            "memory_used_bytes": m.get("memory_used_bytes").and_then(|v| v.as_i64()).unwrap_or(0),
+            "memory_total_bytes": m.get("memory_total_bytes").and_then(|v| v.as_i64()).unwrap_or(0),
             "disk_percent": disk,
             "top_process": top_process,
         })

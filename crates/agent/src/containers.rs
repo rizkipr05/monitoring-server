@@ -1,21 +1,57 @@
-use pulsenode_shared::ContainerSummary;
+use pulsenode_shared::{
+    parse_compose_labels, parse_docker_stats_lines, resolve_container_action_args,
+    ContainerLiveStats, ContainerSummary,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::RwLock;
+
+type StatsCache = Arc<RwLock<HashMap<String, ContainerLiveStats>>>;
+
+fn stats_cache() -> &'static StatsCache {
+    static CACHE: OnceLock<StatsCache> = OnceLock::new();
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new())));
+    STARTED.get_or_init(|| {
+        let c = cache.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut next = HashMap::new();
+                for bin in ["docker", "podman"] {
+                    if let Ok(out) = Command::new(bin)
+                        .args(["stats", "--no-stream", "--format", "{{json .}}"])
+                        .output()
+                        .await
+                    {
+                        if out.status.success() {
+                            next.extend(parse_docker_stats_lines(&String::from_utf8_lossy(&out.stdout)));
+                        }
+                    }
+                }
+                *c.write().await = next;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    });
+    cache
+}
 
 pub async fn collect_containers() -> Vec<ContainerSummary> {
+    let stats = stats_cache().read().await.clone();
     let mut containers = Vec::new();
-    containers.extend(query_runtime("docker").await);
-    containers.extend(query_runtime("podman").await);
+    containers.extend(query_runtime("docker", &stats).await);
+    containers.extend(query_runtime("podman", &stats).await);
     containers
 }
 
 pub async fn run_container_action(runtime: &str, container_id: &str, action: &str) -> Result<String, String> {
     let bin = if runtime == "podman" { "podman" } else { "docker" };
-    if !matches!(action, "start" | "stop" | "restart") {
-        return Err(format!("Unsupported action: {action}"));
-    }
+    let args = resolve_container_action_args(action, container_id)?;
 
     let out = Command::new(bin)
-        .args([action, container_id])
+        .args(&args)
         .output()
         .await
         .map_err(|e| format!("Failed to invoke {bin}: {e}"))?;
@@ -57,7 +93,10 @@ pub async fn fetch_container_logs(
     Ok(lines)
 }
 
-async fn query_runtime(bin: &str) -> Vec<ContainerSummary> {
+async fn query_runtime(
+    bin: &str,
+    stats_map: &HashMap<String, ContainerLiveStats>,
+) -> Vec<ContainerSummary> {
     let Ok(out) = Command::new(bin)
         .args(["ps", "-a", "--no-trunc", "--format", "{{json .}}"])
         .output()
@@ -74,7 +113,7 @@ async fn query_runtime(bin: &str) -> Vec<ContainerSummary> {
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .map(|v| {
-            let id = v
+            let id: String = v
                 .get("ID")
                 .or_else(|| v.get("Id"))
                 .and_then(|x| x.as_str())
@@ -102,6 +141,10 @@ async fn query_runtime(bin: &str) -> Vec<ContainerSummary> {
                 ports_raw.split(',').map(|p| p.trim().to_string()).collect()
             };
 
+            let labels_raw = v.get("Labels").and_then(|x| x.as_str()).unwrap_or("");
+            let (project, compose_service) = parse_compose_labels(labels_raw);
+            let st = stats_map.get(&id).or_else(|| stats_map.get(&name));
+
             ContainerSummary {
                 id,
                 name,
@@ -110,6 +153,12 @@ async fn query_runtime(bin: &str) -> Vec<ContainerSummary> {
                 state,
                 status,
                 ports,
+                project,
+                compose_service,
+                cpu_percent: st.map(|s| s.cpu_percent),
+                memory_usage: st.map(|s| s.memory_usage.clone()),
+                net_rx: st.map(|s| s.net_rx.clone()),
+                net_tx: st.map(|s| s.net_tx.clone()),
             }
         })
         .collect()

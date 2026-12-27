@@ -16,6 +16,9 @@ export const AutomationService = {
     resolveAlert(id) {
         return api(`/api/v1/alerts/${id}/resolve`, { method: 'POST' });
     },
+    clearResolvedAlerts() {
+        return api('/api/v1/alerts/resolved', { method: 'DELETE' });
+    },
     createWebhook(payload) {
         return api('/api/v1/notifications', { method: 'POST', body: payload });
     },

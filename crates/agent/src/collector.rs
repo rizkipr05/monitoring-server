@@ -1,8 +1,8 @@
 use crate::containers::collect_containers;
 use chrono::Utc;
 use pulsenode_shared::{
-    CpuMetrics, DiskMetrics, LoadAverageMetrics, MemoryMetrics, NetworkMetrics, ProcessMetrics,
-    ServiceStatus, TelemetryPayload,
+    CpuMetrics, DiskMetrics, GpuMetrics, LoadAverageMetrics, MemoryMetrics, NetworkMetrics,
+    ProcessMetrics, ServiceStatus, TelemetryPayload,
 };
 use std::collections::HashSet;
 use std::time::Instant;
@@ -58,7 +58,8 @@ impl SystemCollector {
         let disks = self.collect_disks();
         let network = self.collect_network();
         let top_processes = self.collect_top_processes(10);
-        let (services, containers) = tokio::join!(collect_services(10), collect_containers());
+        let (services, containers, gpus) =
+            tokio::join!(collect_services(10), collect_containers(), collect_gpus());
 
         TelemetryPayload {
             hostname: System::host_name(),
@@ -91,6 +92,7 @@ impl SystemCollector {
             top_processes,
             services,
             containers,
+            gpus,
         }
     }
 
@@ -177,6 +179,105 @@ impl SystemCollector {
         procs.truncate(limit);
         procs
     }
+}
+
+async fn collect_gpus() -> Vec<GpuMetrics> {
+    let mut gpus = Vec::new();
+
+    // 1. Try NVIDIA GPU via nvidia-smi
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                if cols.len() >= 4 {
+                    let usage = cols[1].parse::<f64>().unwrap_or(0.0);
+                    let mem_used = cols[2].parse::<u64>().unwrap_or(0).saturating_mul(1024 * 1024);
+                    let mem_total = cols[3].parse::<u64>().unwrap_or(0).saturating_mul(1024 * 1024);
+                    let temp = cols.get(4).and_then(|s| s.parse::<f64>().ok());
+                    gpus.push(GpuMetrics {
+                        name: cols[0].to_string(),
+                        vendor: "NVIDIA".to_string(),
+                        usage_percent: usage,
+                        memory_used_bytes: mem_used,
+                        memory_total_bytes: mem_total,
+                        temperature_c: temp,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Fallback / Linux DRM sysfs (AMD amdgpu / Intel)
+    if gpus.is_empty() {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with("card") || name.contains('-') {
+                    continue;
+                }
+                let dev_dir = entry.path().join("device");
+                let busy_path = dev_dir.join("gpu_busy_percent");
+                if let Ok(busy_str) = std::fs::read_to_string(&busy_path) {
+                    let usage = busy_str.trim().parse::<f64>().unwrap_or(0.0);
+                    let mem_used = std::fs::read_to_string(dev_dir.join("mem_info_vram_used"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let mem_total = std::fs::read_to_string(dev_dir.join("mem_info_vram_total"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+
+                    let mut driver_name = "GPU".to_string();
+                    if let Ok(uevent) = std::fs::read_to_string(dev_dir.join("uevent")) {
+                        for line in uevent.lines() {
+                            if let Some(drv) = line.strip_prefix("DRIVER=") {
+                                driver_name = drv.to_string();
+                            }
+                        }
+                    }
+
+                    let mut temp_c = None;
+                    if let Ok(hwmons) = std::fs::read_dir(dev_dir.join("hwmon")) {
+                        for hm in hwmons.flatten() {
+                            if let Ok(t_str) = std::fs::read_to_string(hm.path().join("temp1_input")) {
+                                if let Ok(millideg) = t_str.trim().parse::<f64>() {
+                                    temp_c = Some((millideg / 100.0).round() / 10.0);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let vendor = if driver_name.contains("amd") {
+                        "AMD".to_string()
+                    } else if driver_name.contains("i915") || driver_name.contains("xe") {
+                        "Intel".to_string()
+                    } else {
+                        driver_name.to_uppercase()
+                    };
+
+                    gpus.push(GpuMetrics {
+                        name: format!("{vendor} ({driver_name})"),
+                        vendor,
+                        usage_percent: usage,
+                        memory_used_bytes: mem_used,
+                        memory_total_bytes: mem_total,
+                        temperature_c: temp_c,
+                    });
+                }
+            }
+        }
+    }
+
+    gpus
 }
 
 async fn collect_services(limit: usize) -> Vec<ServiceStatus> {

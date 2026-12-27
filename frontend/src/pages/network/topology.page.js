@@ -1,4 +1,5 @@
 import { escapeHtml } from '../../core/format.js';
+import { roleBadgeHtml } from '../../core/service-roles.js';
 import { NetworkService } from '../../services/network.service.js';
 
 export function renderTopologyPage(root) {
@@ -33,7 +34,8 @@ export function renderTopologyPage(root) {
                             ${(n.containers || []).length ? n.containers.map((c) => `
                                 <div class="flex items-center justify-between rounded border border-[#162035] bg-[#060a14] px-3 py-2 text-xs">
                                     <div class="flex items-center gap-2 min-w-0">
-                                        <span class="h-1.5 w-1.5 rounded-full ${c.state === 'running' ? 'bg-emerald-400' : 'bg-slate-600'}"></span>
+                                        <span class="h-1.5 w-1.5 shrink-0 rounded-full ${c.state === 'running' ? 'bg-emerald-400' : 'bg-slate-600'}"></span>
+                                        ${roleBadgeHtml(c.role)}
                                         <span class="truncate font-medium text-slate-200">${escapeHtml(c.name)}</span>
                                         <span class="font-mono text-[10px] text-cyan-400">${escapeHtml(c.image)}</span>
                                     </div>

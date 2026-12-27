@@ -1,4 +1,6 @@
-use pulsenode_shared::ContainerSummary;
+use pulsenode_shared::{
+    parse_compose_labels, parse_docker_stats_lines, resolve_container_action_args, ContainerSummary,
+};
 use tokio::process::Command;
 
 pub async fn list_local_containers() -> Vec<ContainerSummary> {
@@ -29,12 +31,10 @@ pub async fn run_local_container_action(
         _ => "docker",
     };
 
-    if !matches!(action, "start" | "stop" | "restart") {
-        return Err(format!("Unsupported container action: {action}"));
-    }
+    let args = resolve_container_action_args(action, container_id)?;
 
     let output = Command::new(bin)
-        .args([action, container_id])
+        .args(&args)
         .output()
         .await
         .map_err(|e| format!("Failed to invoke {bin}: {e}"))?;
@@ -75,11 +75,15 @@ pub async fn fetch_local_container_logs(
 }
 
 async fn query_cli_containers(bin: &str) -> Vec<ContainerSummary> {
-    let Ok(output) = Command::new(bin)
-        .args(["ps", "-a", "--no-trunc", "--format", "{{json .}}"])
-        .output()
-        .await
-    else {
+    let (ps_res, stats_res) = tokio::join!(
+        Command::new(bin)
+            .args(["ps", "-a", "--no-trunc", "--format", "{{json .}}"])
+            .output(),
+        Command::new(bin)
+            .args(["stats", "--no-stream", "--format", "{{json .}}"])
+            .output()
+    );
+    let Ok(output) = ps_res else {
         return Vec::new();
     };
 
@@ -87,11 +91,16 @@ async fn query_cli_containers(bin: &str) -> Vec<ContainerSummary> {
         return Vec::new();
     }
 
+    let stats_map = match stats_res {
+        Ok(s) if s.status.success() => parse_docker_stats_lines(&String::from_utf8_lossy(&s.stdout)),
+        _ => Default::default(),
+    };
+
     let text = String::from_utf8_lossy(&output.stdout);
     text.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .map(|v| {
-            let id = v.get("ID").or_else(|| v.get("Id")).and_then(|x| x.as_str()).unwrap_or("").chars().take(12).collect();
+            let id: String = v.get("ID").or_else(|| v.get("Id")).and_then(|x| x.as_str()).unwrap_or("").chars().take(12).collect();
             let name = v.get("Names").and_then(|x| x.as_str()).unwrap_or("unnamed").trim_start_matches('/').to_string();
             let image = v.get("Image").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let state = v.get("State").and_then(|x| x.as_str()).unwrap_or("unknown").to_lowercase();
@@ -102,6 +111,9 @@ async fn query_cli_containers(bin: &str) -> Vec<ContainerSummary> {
             } else {
                 ports_raw.split(',').map(|p| p.trim().to_string()).collect()
             };
+            let labels_raw = v.get("Labels").and_then(|x| x.as_str()).unwrap_or("");
+            let (project, compose_service) = parse_compose_labels(labels_raw);
+            let st = stats_map.get(&id).or_else(|| stats_map.get(&name));
             ContainerSummary {
                 id,
                 name,
@@ -110,6 +122,12 @@ async fn query_cli_containers(bin: &str) -> Vec<ContainerSummary> {
                 state,
                 status,
                 ports,
+                project,
+                compose_service,
+                cpu_percent: st.map(|s| s.cpu_percent),
+                memory_usage: st.map(|s| s.memory_usage.clone()),
+                net_rx: st.map(|s| s.net_rx.clone()),
+                net_tx: st.map(|s| s.net_tx.clone()),
             }
         })
         .collect()

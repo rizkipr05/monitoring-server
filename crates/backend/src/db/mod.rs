@@ -1,123 +1,43 @@
+pub mod models;
+pub use models::*;
+
 use chrono::Utc;
 use pulsenode_shared::{TelemetryPayload, TroubleshootingCheck};
-use serde::Serialize;
-use sqlx::{mysql::MySqlPoolOptions, sqlite::SqlitePoolOptions, MySqlPool, Row, SqlitePool};
+use sqlx::{
+    mysql::MySqlPoolOptions, postgres::PgPoolOptions, sqlite::SqlitePoolOptions, MySqlPool, PgPool,
+    Row, SqlitePool,
+};
 
 #[derive(Clone)]
 pub enum DbPool {
+    Postgres(PgPool),
     Sqlite(SqlitePool),
     MySql(MySqlPool),
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct UserRecord {
-    pub id: i64,
-    pub name: String,
-    pub email: String,
-    #[serde(skip_serializing)]
-    pub password: String,
-    pub role: String,
-    pub is_active: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ServerRecord {
-    pub id: i64,
-    pub name: String,
-    pub hostname: Option<String>,
-    pub ip_address: Option<String>,
-    pub os_name: Option<String>,
-    pub os_version: Option<String>,
-    pub arch: Option<String>,
-    pub cpu_cores: Option<i64>,
-    pub total_memory_bytes: Option<i64>,
-    pub token_prefix: String,
-    pub status: String,
-    pub cpu_warning_threshold: f64,
-    pub memory_warning_threshold: f64,
-    pub disk_warning_threshold: f64,
-    pub uptime_seconds: Option<i64>,
-    pub last_seen_at: Option<String>,
-    pub latest_metrics: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct NotificationTarget {
-    pub id: i64,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub url: String,
-    pub is_enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AlertRecord {
-    pub id: i64,
-    pub server_id: i64,
-    pub server_name: String,
-    pub metric_type: String,
-    pub severity: String,
-    pub message: String,
-    pub resolved_at: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SnapshotRecord {
-    pub time: String,
-    pub cpu_percent: f64,
-    pub memory_percent: f64,
-    pub disk_percent: f64,
-    pub net_rx_bps: i64,
-    pub net_tx_bps: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DiagnosticReportRecord {
-    pub id: i64,
-    pub server_id: i64,
-    pub overall_status: String,
-    pub summary: String,
-    pub checks: serde_json::Value,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProxyRouteRecord {
-    pub id: i64,
-    pub domain: String,
-    pub upstream: String,
-    pub tls: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RegistryRecord {
-    pub id: i64,
-    pub name: String,
-    pub url: String,
-    pub username: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AuditLogRecord {
-    pub id: i64,
-    pub actor: String,
-    pub action: String,
-    pub detail: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct TriggeredAlert {
-    pub metric_type: String,
-    pub severity: String,
-    pub message: String,
+fn pg_sql(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut idx = 1usize;
+    for ch in sql.chars() {
+        if ch == '?' {
+            out.push('$');
+            out.push_str(&idx.to_string());
+            idx += 1;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 macro_rules! exec_sql {
     ($pool:expr, $sql:expr $(, $arg:expr)*) => {
         match $pool {
+            DbPool::Postgres(p) => {
+                let q = pg_sql($sql);
+                sqlx::query(&q)$(.bind($arg))*.execute(p).await?
+                    .rows_affected()
+            }
             DbPool::Sqlite(p) => {
                 sqlx::query($sql)$(.bind($arg))*.execute(p).await?
                     .rows_affected()
@@ -133,6 +53,10 @@ macro_rules! exec_sql {
 macro_rules! insert_id_sql {
     ($pool:expr, $sql:expr $(, $arg:expr)*) => {
         match $pool {
+            DbPool::Postgres(p) => {
+                let q = format!("{} RETURNING id", pg_sql($sql));
+                sqlx::query_scalar::<_, i64>(&q)$(.bind($arg))*.fetch_one(p).await?
+            }
             DbPool::Sqlite(p) => {
                 sqlx::query($sql)$(.bind($arg))*.execute(p).await?
                     .last_insert_rowid()
@@ -148,6 +72,11 @@ macro_rules! insert_id_sql {
 macro_rules! map_rows {
     ($pool:expr, $sql:expr, [$($arg:expr),*], |$row:ident| $body:expr) => {
         match $pool {
+            DbPool::Postgres(p) => {
+                let q = pg_sql($sql);
+                let rows = sqlx::query(&q)$(.bind($arg))*.fetch_all(p).await?;
+                rows.into_iter().map(|$row| $body).collect::<Vec<_>>()
+            }
             DbPool::Sqlite(p) => {
                 let rows = sqlx::query($sql)$(.bind($arg))*.fetch_all(p).await?;
                 rows.into_iter().map(|$row| $body).collect::<Vec<_>>()
@@ -163,6 +92,11 @@ macro_rules! map_rows {
 macro_rules! map_opt {
     ($pool:expr, $sql:expr, [$($arg:expr),*], |$row:ident| $body:expr) => {
         match $pool {
+            DbPool::Postgres(p) => {
+                let q = pg_sql($sql);
+                let opt = sqlx::query(&q)$(.bind($arg))*.fetch_optional(p).await?;
+                opt.map(|$row| $body)
+            }
             DbPool::Sqlite(p) => {
                 let opt = sqlx::query($sql)$(.bind($arg))*.fetch_optional(p).await?;
                 opt.map(|$row| $body)
@@ -177,7 +111,13 @@ macro_rules! map_opt {
 
 impl DbPool {
     pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
-        let pool = if database_url.starts_with("mysql://") || database_url.starts_with("mariadb://") {
+        let pool = if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+            let p = PgPoolOptions::new()
+                .max_connections(15)
+                .connect(database_url)
+                .await?;
+            Self::Postgres(p)
+        } else if database_url.starts_with("mysql://") || database_url.starts_with("mariadb://") {
             let p = MySqlPoolOptions::new()
                 .max_connections(10)
                 .connect(database_url)
@@ -195,120 +135,237 @@ impl DbPool {
     }
 
     pub async fn ensure_schema(&self) -> Result<(), sqlx::Error> {
-        let stmts = [
-            "CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                email TEXT NOT NULL UNIQUE,
-                password TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'viewer',
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT,
-                updated_at TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS servers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                hostname TEXT,
-                ip_address TEXT,
-                os_name TEXT,
-                os_version TEXT,
-                kernel_version TEXT,
-                arch TEXT,
-                cpu_cores INTEGER,
-                total_memory_bytes INTEGER,
-                api_token_hash TEXT NOT NULL,
-                token_prefix TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'offline',
-                cpu_warning_threshold REAL NOT NULL DEFAULT 80,
-                memory_warning_threshold REAL NOT NULL DEFAULT 85,
-                disk_warning_threshold REAL NOT NULL DEFAULT 90,
-                uptime_seconds INTEGER,
-                last_seen_at TEXT,
-                latest_metrics TEXT,
-                created_at TEXT,
-                updated_at TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS metric_snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                server_id INTEGER NOT NULL,
-                cpu_percent REAL NOT NULL,
-                memory_percent REAL NOT NULL,
-                memory_used_bytes INTEGER NOT NULL,
-                memory_total_bytes INTEGER NOT NULL,
-                disk_percent REAL NOT NULL DEFAULT 0,
-                net_rx_bps INTEGER NOT NULL DEFAULT 0,
-                net_tx_bps INTEGER NOT NULL DEFAULT 0,
-                load_one REAL,
-                uptime_seconds INTEGER NOT NULL DEFAULT 0,
-                disks TEXT,
-                top_processes TEXT,
-                recorded_at TEXT NOT NULL,
-                created_at TEXT,
-                updated_at TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                server_id INTEGER NOT NULL,
-                metric_type TEXT NOT NULL,
-                severity TEXT NOT NULL DEFAULT 'warning',
-                message TEXT NOT NULL,
-                value REAL,
-                threshold REAL,
-                resolved_at TEXT,
-                created_at TEXT,
-                updated_at TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS notification_channels (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                type TEXT NOT NULL DEFAULT 'webhook',
-                url TEXT NOT NULL,
-                is_enabled INTEGER NOT NULL DEFAULT 1,
-                events TEXT,
-                last_triggered_at TEXT,
-                created_at TEXT,
-                updated_at TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS troubleshooting_reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                server_id INTEGER NOT NULL,
-                triggered_by INTEGER,
-                overall_status TEXT NOT NULL DEFAULT 'pass',
-                summary TEXT NOT NULL,
-                checks TEXT NOT NULL,
-                created_at TEXT,
-                updated_at TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS proxy_routes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                domain TEXT NOT NULL,
-                upstream TEXT NOT NULL,
-                tls INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS registries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                url TEXT NOT NULL,
-                username TEXT NOT NULL DEFAULT '',
-                created_at TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS audit_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                actor TEXT NOT NULL,
-                action TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )",
-            "CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )",
-        ];
+        if let Self::Postgres(p) = self {
+            let pg_stmts = [
+                "CREATE TABLE IF NOT EXISTS users (
+                    id BIGSERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    password TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'viewer',
+                    is_active BIGINT NOT NULL DEFAULT 1,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS servers (
+                    id BIGSERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    hostname TEXT,
+                    ip_address TEXT,
+                    os_name TEXT,
+                    os_version TEXT,
+                    kernel_version TEXT,
+                    arch TEXT,
+                    cpu_cores BIGINT,
+                    total_memory_bytes BIGINT,
+                    api_token_hash TEXT NOT NULL,
+                    token_prefix TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'offline',
+                    cpu_warning_threshold DOUBLE PRECISION NOT NULL DEFAULT 80,
+                    memory_warning_threshold DOUBLE PRECISION NOT NULL DEFAULT 85,
+                    disk_warning_threshold DOUBLE PRECISION NOT NULL DEFAULT 90,
+                    uptime_seconds BIGINT,
+                    last_seen_at TEXT,
+                    latest_metrics TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS metric_snapshots (
+                    id BIGSERIAL PRIMARY KEY,
+                    server_id BIGINT NOT NULL,
+                    cpu_percent DOUBLE PRECISION NOT NULL,
+                    memory_percent DOUBLE PRECISION NOT NULL,
+                    memory_used_bytes BIGINT NOT NULL,
+                    memory_total_bytes BIGINT NOT NULL,
+                    disk_percent DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    net_rx_bps BIGINT NOT NULL DEFAULT 0,
+                    net_tx_bps BIGINT NOT NULL DEFAULT 0,
+                    load_one DOUBLE PRECISION,
+                    uptime_seconds BIGINT NOT NULL DEFAULT 0,
+                    disks TEXT,
+                    top_processes TEXT,
+                    recorded_at TEXT NOT NULL,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS alerts (
+                    id BIGSERIAL PRIMARY KEY,
+                    server_id BIGINT NOT NULL,
+                    metric_type TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'warning',
+                    message TEXT NOT NULL,
+                    value DOUBLE PRECISION,
+                    threshold DOUBLE PRECISION,
+                    resolved_at TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS notification_channels (
+                    id BIGSERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    type TEXT NOT NULL DEFAULT 'webhook',
+                    url TEXT NOT NULL,
+                    is_enabled BIGINT NOT NULL DEFAULT 1,
+                    events TEXT,
+                    last_triggered_at TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS troubleshooting_reports (
+                    id BIGSERIAL PRIMARY KEY,
+                    server_id BIGINT NOT NULL,
+                    triggered_by BIGINT,
+                    overall_status TEXT NOT NULL DEFAULT 'pass',
+                    summary TEXT NOT NULL,
+                    checks TEXT NOT NULL,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS proxy_routes (
+                    id BIGSERIAL PRIMARY KEY,
+                    domain TEXT NOT NULL,
+                    upstream TEXT NOT NULL,
+                    tls BIGINT NOT NULL DEFAULT 1,
+                    created_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS registries (
+                    id BIGSERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    created_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS audit_logs (
+                    id BIGSERIAL PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )",
+            ];
+            for s in pg_stmts {
+                sqlx::query(s).execute(p).await?;
+            }
+            return Ok(());
+        }
 
         if let Self::Sqlite(p) = self {
-            for s in stmts {
+            let sqlite_stmts = [
+                "CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    password TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'viewer',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS servers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    hostname TEXT,
+                    ip_address TEXT,
+                    os_name TEXT,
+                    os_version TEXT,
+                    kernel_version TEXT,
+                    arch TEXT,
+                    cpu_cores INTEGER,
+                    total_memory_bytes INTEGER,
+                    api_token_hash TEXT NOT NULL,
+                    token_prefix TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'offline',
+                    cpu_warning_threshold REAL NOT NULL DEFAULT 80,
+                    memory_warning_threshold REAL NOT NULL DEFAULT 85,
+                    disk_warning_threshold REAL NOT NULL DEFAULT 90,
+                    uptime_seconds INTEGER,
+                    last_seen_at TEXT,
+                    latest_metrics TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS metric_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    server_id INTEGER NOT NULL,
+                    cpu_percent REAL NOT NULL,
+                    memory_percent REAL NOT NULL,
+                    memory_used_bytes INTEGER NOT NULL,
+                    memory_total_bytes INTEGER NOT NULL,
+                    disk_percent REAL NOT NULL DEFAULT 0,
+                    net_rx_bps INTEGER NOT NULL DEFAULT 0,
+                    net_tx_bps INTEGER NOT NULL DEFAULT 0,
+                    load_one REAL,
+                    uptime_seconds INTEGER NOT NULL DEFAULT 0,
+                    disks TEXT,
+                    top_processes TEXT,
+                    recorded_at TEXT NOT NULL,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    server_id INTEGER NOT NULL,
+                    metric_type TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'warning',
+                    message TEXT NOT NULL,
+                    value REAL,
+                    threshold REAL,
+                    resolved_at TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS notification_channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    type TEXT NOT NULL DEFAULT 'webhook',
+                    url TEXT NOT NULL,
+                    is_enabled INTEGER NOT NULL DEFAULT 1,
+                    events TEXT,
+                    last_triggered_at TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS troubleshooting_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    server_id INTEGER NOT NULL,
+                    triggered_by INTEGER,
+                    overall_status TEXT NOT NULL DEFAULT 'pass',
+                    summary TEXT NOT NULL,
+                    checks TEXT NOT NULL,
+                    created_at TEXT,
+                    updated_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS proxy_routes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    domain TEXT NOT NULL,
+                    upstream TEXT NOT NULL,
+                    tls INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS registries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    created_at TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )",
+            ];
+            for s in sqlite_stmts {
                 sqlx::query(s).execute(p).await?;
             }
         }
@@ -317,6 +374,7 @@ impl DbPool {
 
     pub async fn seed_defaults(&self) -> Result<(), sqlx::Error> {
         let user_count: i64 = match self {
+            Self::Postgres(p) => sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(p).await?,
             Self::Sqlite(p) => sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(p).await?,
             Self::MySql(p) => sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(p).await?,
         };
@@ -346,6 +404,7 @@ impl DbPool {
         }
 
         let srv_count: i64 = match self {
+            Self::Postgres(p) => sqlx::query_scalar("SELECT COUNT(*) FROM servers").fetch_one(p).await?,
             Self::Sqlite(p) => sqlx::query_scalar("SELECT COUNT(*) FROM servers").fetch_one(p).await?,
             Self::MySql(p) => sqlx::query_scalar("SELECT COUNT(*) FROM servers").fetch_one(p).await?,
         };
@@ -564,12 +623,66 @@ impl DbPool {
         Ok(())
     }
 
-    pub async fn record_telemetry(
+    async fn upsert_or_resolve_alert(
         &self,
-        server: &ServerRecord,
-        payload: &TelemetryPayload,
-        source_ip: Option<&str>,
-    ) -> Result<(String, Vec<TriggeredAlert>), sqlx::Error> {
+        server_id: i64,
+        metric_type: &str,
+        is_problem: bool,
+        severity: &str,
+        message: &str,
+        value: Option<f64>,
+        threshold: Option<f64>,
+        now_str: &str,
+        out_events: &mut Vec<TriggeredAlert>,
+    ) -> Result<bool, sqlx::Error> {
+        let active_sql = "SELECT id FROM alerts WHERE server_id = ? AND metric_type = ? AND resolved_at IS NULL LIMIT 1";
+        let existing_id: Option<i64> = match self {
+            Self::Postgres(p) => sqlx::query_scalar(&pg_sql(active_sql)).bind(server_id).bind(metric_type).fetch_optional(p).await?,
+            Self::Sqlite(p) => sqlx::query_scalar(active_sql).bind(server_id).bind(metric_type).fetch_optional(p).await?,
+            Self::MySql(p) => sqlx::query_scalar(active_sql).bind(server_id).bind(metric_type).fetch_optional(p).await?,
+        };
+
+        if is_problem {
+            if let Some(alert_id) = existing_id {
+                exec_sql!(
+                    self,
+                    "UPDATE alerts SET severity = ?, value = ?, threshold = ?, message = ?, updated_at = ? WHERE id = ?",
+                    severity, value, threshold, message, now_str, alert_id
+                );
+            } else {
+                exec_sql!(
+                    self,
+                    "INSERT INTO alerts (server_id, metric_type, severity, message, value, threshold, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    server_id, metric_type, severity, message, value, threshold, now_str, now_str
+                );
+                out_events.push(TriggeredAlert {
+                    metric_type: metric_type.to_string(),
+                    severity: severity.to_string(),
+                    message: message.to_string(),
+                    resolved: false,
+                });
+            }
+            return Ok(true);
+        }
+
+        if let Some(alert_id) = existing_id {
+            exec_sql!(
+                self,
+                "UPDATE alerts SET resolved_at = ?, updated_at = ? WHERE id = ?",
+                now_str, now_str, alert_id
+            );
+            let rec_msg = format!("Pulih: {message}");
+            out_events.push(TriggeredAlert {
+                metric_type: metric_type.to_string(),
+                severity: "info".to_string(),
+                message: rec_msg,
+                resolved: true,
+            });
+        }
+        Ok(false)
+    }
+
+    pub async fn record_telemetry(&self, server: &ServerRecord, payload: &TelemetryPayload, source_ip: Option<&str>) -> Result<(String, Vec<TriggeredAlert>), sqlx::Error> {
         let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let disk_percent = payload.disks.iter().map(|d| d.usage_percent).fold(0.0_f64, f64::max);
         let disks_json = serde_json::to_string(&payload.disks).unwrap_or_else(|_| "[]".into());
@@ -591,6 +704,7 @@ impl DbPool {
             "top_processes": payload.top_processes,
             "services": payload.services,
             "containers": payload.containers,
+            "gpus": payload.gpus,
             "recorded_at": payload.collected_at,
         })
         .to_string();
@@ -629,42 +743,104 @@ impl DbPool {
         let mut any_active = false;
 
         for (metric_type, label, value, threshold) in checks {
-            let active_sql = "SELECT id FROM alerts WHERE server_id = ? AND metric_type = ? AND resolved_at IS NULL LIMIT 1";
-            let existing_id: Option<i64> = match self {
-                Self::Sqlite(p) => sqlx::query_scalar(active_sql).bind(server.id).bind(metric_type).fetch_optional(p).await?,
-                Self::MySql(p) => sqlx::query_scalar(active_sql).bind(server.id).bind(metric_type).fetch_optional(p).await?,
+            let is_high = value >= threshold;
+            let critical_at = (threshold + 10.0).min(98.0);
+            let severity = if value >= critical_at { "critical" } else { "warning" };
+            let msg = if is_high {
+                format!("{label} reached {value:.1}% (threshold {threshold:.1}%)")
+            } else {
+                format!("{label} normal ({value:.1}%)")
             };
-
-            if value >= threshold {
+            if self
+                .upsert_or_resolve_alert(
+                    server.id,
+                    metric_type,
+                    is_high,
+                    severity,
+                    &msg,
+                    Some(value),
+                    Some(threshold),
+                    &now_str,
+                    &mut new_alerts,
+                )
+                .await?
+            {
                 any_active = true;
-                let critical_at = (threshold + 10.0).min(98.0);
-                let severity = if value >= critical_at { "critical" } else { "warning" };
-                let msg = format!("{label} reached {value:.1}% (threshold {threshold:.1}%)");
+            }
+        }
 
-                if let Some(alert_id) = existing_id {
-                    exec_sql!(
-                        self,
-                        "UPDATE alerts SET severity = ?, value = ?, threshold = ?, message = ?, updated_at = ? WHERE id = ?",
-                        severity, value, threshold, &msg, &now_str, alert_id
-                    );
-                } else {
-                    exec_sql!(
-                        self,
-                        "INSERT INTO alerts (server_id, metric_type, severity, message, value, threshold, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        server.id, metric_type, severity, &msg, value, threshold, &now_str, &now_str
-                    );
-                    new_alerts.push(TriggeredAlert {
-                        metric_type: metric_type.to_string(),
-                        severity: severity.to_string(),
-                        message: msg,
-                    });
+        // Check container health & stopped/exited/disappeared states
+        let mut seen_container_metrics = std::collections::HashSet::new();
+        for c in &payload.containers {
+            let metric_type = format!("container:{}", c.name);
+            seen_container_metrics.insert(metric_type.clone());
+            let role = crate::services::fleet_logic::classify_container_role(
+                &c.name,
+                &c.image,
+                c.compose_service.as_deref(),
+                &c.ports,
+            );
+            let project = crate::services::fleet_logic::infer_project_name(
+                &c.name,
+                c.project.as_deref(),
+            );
+            let is_running = c.state.eq_ignore_ascii_case("running");
+            let is_unhealthy = c.status.to_ascii_lowercase().contains("unhealthy");
+            let is_problem = !is_running || is_unhealthy;
+            let msg = if is_problem {
+                format!(
+                    "Container {} [{role} · {project}] bermasalah: state={} ({})",
+                    c.name, c.state, c.status
+                )
+            } else {
+                format!("Container {} [{role} · {project}] kembali RUNNING", c.name)
+            };
+            if self
+                .upsert_or_resolve_alert(
+                    server.id,
+                    &metric_type,
+                    is_problem,
+                    "critical",
+                    &msg,
+                    Some(if is_problem { 0.0 } else { 1.0 }),
+                    Some(1.0),
+                    &now_str,
+                    &mut new_alerts,
+                )
+                .await?
+            {
+                any_active = true;
+            }
+        }
+
+        // Detect containers that previously existed & running but vanished completely
+        if let Some(prev_arr) = server.latest_metrics.get("containers").and_then(|v| v.as_array()) {
+            for prev in prev_arr {
+                let prev_name = prev.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let prev_state = prev.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                if prev_name.is_empty() || !prev_state.eq_ignore_ascii_case("running") {
+                    continue;
                 }
-            } else if let Some(alert_id) = existing_id {
-                exec_sql!(
-                    self,
-                    "UPDATE alerts SET resolved_at = ?, updated_at = ? WHERE id = ?",
-                    &now_str, &now_str, alert_id
-                );
+                let metric_type = format!("container:{prev_name}");
+                if !seen_container_metrics.contains(&metric_type) {
+                    let msg = format!("Container {prev_name} menghilang / berhenti berjalan");
+                    if self
+                        .upsert_or_resolve_alert(
+                            server.id,
+                            &metric_type,
+                            true,
+                            "critical",
+                            &msg,
+                            Some(0.0),
+                            Some(1.0),
+                            &now_str,
+                            &mut new_alerts,
+                        )
+                        .await?
+                    {
+                        any_active = true;
+                    }
+                }
             }
         }
 
@@ -695,44 +871,94 @@ impl DbPool {
         Ok((status.to_string(), new_alerts))
     }
 
+    fn parse_webhook_config(raw: Option<String>) -> ChannelConfig {
+        raw.and_then(|s| serde_json::from_str::<ChannelConfig>(&s).ok())
+            .unwrap_or_default()
+    }
+
     pub async fn list_enabled_webhooks(&self) -> Result<Vec<NotificationTarget>, sqlx::Error> {
-        let sql = "SELECT id, name, type, url, is_enabled FROM notification_channels WHERE is_enabled = 1";
+        let sql = "SELECT id, name, type, url, is_enabled, events, CAST(last_triggered_at AS TEXT) AS last_str FROM notification_channels WHERE is_enabled = 1";
         let out = map_rows!(self, sql, [], |r| {
             let en: i64 = r.try_get("is_enabled").unwrap_or(1);
+            let ev: Option<String> = r.try_get("events").ok();
             NotificationTarget {
                 id: r.get("id"),
                 name: r.get("name"),
                 kind: r.get("type"),
                 url: r.get("url"),
                 is_enabled: en != 0,
+                config: Self::parse_webhook_config(ev),
+                last_triggered_at: r.try_get("last_str").ok(),
             }
         });
         Ok(out)
     }
 
     pub async fn list_all_webhooks(&self) -> Result<Vec<NotificationTarget>, sqlx::Error> {
-        let sql = "SELECT id, name, type, url, is_enabled FROM notification_channels ORDER BY id DESC";
+        let sql = "SELECT id, name, type, url, is_enabled, events, CAST(last_triggered_at AS TEXT) AS last_str FROM notification_channels ORDER BY id DESC";
         let out = map_rows!(self, sql, [], |r| {
             let en: i64 = r.try_get("is_enabled").unwrap_or(1);
+            let ev: Option<String> = r.try_get("events").ok();
             NotificationTarget {
                 id: r.get("id"),
                 name: r.get("name"),
                 kind: r.get("type"),
                 url: r.get("url"),
                 is_enabled: en != 0,
+                config: Self::parse_webhook_config(ev),
+                last_triggered_at: r.try_get("last_str").ok(),
             }
         });
         Ok(out)
     }
 
-    pub async fn create_webhook(&self, name: &str, kind: &str, url: &str) -> Result<i64, sqlx::Error> {
+    pub async fn create_webhook(
+        &self,
+        name: &str,
+        kind: &str,
+        url: &str,
+        config: &ChannelConfig,
+    ) -> Result<i64, sqlx::Error> {
         let now = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let cfg_json = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
         let id = insert_id_sql!(
             self,
-            "INSERT INTO notification_channels (name, type, url, is_enabled, events, created_at, updated_at) VALUES (?, ?, ?, 1, '[]', ?, ?)",
-            name, kind, url, &now, &now
+            "INSERT INTO notification_channels (name, type, url, is_enabled, events, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)",
+            name, kind, url, &cfg_json, &now, &now
         );
         Ok(id)
+    }
+
+    pub async fn touch_webhook_triggered(&self, id: i64) {
+        let now = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        match self {
+            Self::Postgres(p) => {
+                let _ = sqlx::query(&pg_sql("UPDATE notification_channels SET last_triggered_at = ? WHERE id = ?"))
+                    .bind(&now)
+                    .bind(id)
+                    .execute(p)
+                    .await;
+            }
+            Self::Sqlite(p) => {
+                let _ = sqlx::query("UPDATE notification_channels SET last_triggered_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(id)
+                    .execute(p)
+                    .await;
+            }
+            Self::MySql(p) => {
+                let _ = sqlx::query("UPDATE notification_channels SET last_triggered_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(id)
+                    .execute(p)
+                    .await;
+            }
+        }
+    }
+
+    pub async fn clear_resolved_alerts(&self) -> Result<u64, sqlx::Error> {
+        let affected = exec_sql!(self, "DELETE FROM alerts WHERE resolved_at IS NOT NULL");
+        Ok(affected)
     }
 
     pub async fn toggle_webhook(&self, id: i64) -> Result<(), sqlx::Error> {
@@ -746,15 +972,18 @@ impl DbPool {
     }
 
     pub async fn get_webhook(&self, id: i64) -> Result<Option<NotificationTarget>, sqlx::Error> {
-        let sql = "SELECT id, name, type, url, is_enabled FROM notification_channels WHERE id = ? LIMIT 1";
+        let sql = "SELECT id, name, type, url, is_enabled, events, CAST(last_triggered_at AS TEXT) AS last_str FROM notification_channels WHERE id = ? LIMIT 1";
         let out = map_opt!(self, sql, [id], |r| {
             let en: i64 = r.try_get("is_enabled").unwrap_or(1);
+            let ev: Option<String> = r.try_get("events").ok();
             NotificationTarget {
                 id: r.get("id"),
                 name: r.get("name"),
                 kind: r.get("type"),
                 url: r.get("url"),
                 is_enabled: en != 0,
+                config: Self::parse_webhook_config(ev),
+                last_triggered_at: r.try_get("last_str").ok(),
             }
         });
         Ok(out)
@@ -769,6 +998,7 @@ impl DbPool {
     ) -> Result<Vec<TroubleshootingCheck>, sqlx::Error> {
         let alert_count_sql = "SELECT COUNT(*) FROM alerts WHERE server_id = ? AND resolved_at IS NULL";
         let active_alerts: i64 = match self {
+            Self::Postgres(p) => sqlx::query_scalar(&pg_sql(alert_count_sql)).bind(server.id).fetch_one(p).await?,
             Self::Sqlite(p) => sqlx::query_scalar(alert_count_sql).bind(server.id).fetch_one(p).await?,
             Self::MySql(p) => sqlx::query_scalar(alert_count_sql).bind(server.id).fetch_one(p).await?,
         };
@@ -910,7 +1140,7 @@ impl DbPool {
 
     pub async fn list_server_snapshots(&self, server_id: i64, limit: i64) -> Result<Vec<SnapshotRecord>, sqlx::Error> {
         let sql = "SELECT CAST(recorded_at AS TEXT) AS rec_str, cpu_percent, memory_percent, disk_percent, net_rx_bps, net_tx_bps \
-                   FROM metric_snapshots WHERE server_id = ? ORDER BY recorded_at DESC LIMIT ?";
+                   FROM metric_snapshots WHERE server_id = ? ORDER BY id DESC LIMIT ?";
         let mut items = map_rows!(self, sql, [server_id, limit], |r| {
             let raw_time: String = r.try_get("rec_str").unwrap_or_default();
             let short_time = raw_time.split_whitespace().nth(1).unwrap_or(&raw_time).to_string();
@@ -1005,6 +1235,10 @@ impl DbPool {
     pub async fn add_audit_log(&self, actor: &str, action: &str, detail: &str) {
         let now = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         match self {
+            Self::Postgres(p) => {
+                let q = pg_sql("INSERT INTO audit_logs (actor, action, detail, created_at) VALUES (?, ?, ?, ?)");
+                let _ = sqlx::query(&q).bind(actor).bind(action).bind(detail).bind(&now).execute(p).await;
+            }
             Self::Sqlite(p) => {
                 let _ = sqlx::query("INSERT INTO audit_logs (actor, action, detail, created_at) VALUES (?, ?, ?, ?)")
                     .bind(actor).bind(action).bind(detail).bind(&now).execute(p).await;
@@ -1031,6 +1265,7 @@ impl DbPool {
     pub async fn get_setting(&self, key: &str, default: &str) -> String {
         let sql = "SELECT value FROM app_settings WHERE key = ? LIMIT 1";
         let res = match self {
+            Self::Postgres(p) => sqlx::query_scalar::<_, String>(&pg_sql(sql)).bind(key).fetch_optional(p).await.ok().flatten(),
             Self::Sqlite(p) => sqlx::query_scalar::<_, String>(sql).bind(key).fetch_optional(p).await.ok().flatten(),
             Self::MySql(p) => sqlx::query_scalar::<_, String>(sql).bind(key).fetch_optional(p).await.ok().flatten(),
         };

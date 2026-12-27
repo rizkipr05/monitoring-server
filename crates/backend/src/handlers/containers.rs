@@ -2,7 +2,9 @@ use crate::auth::{extract_bearer, require_operator, verify_user_token};
 use crate::services::container_runtime::{
     fetch_local_container_logs, list_local_containers, run_local_container_action,
 };
-use crate::services::fleet_logic::gather_fleet_containers;
+use crate::services::fleet_logic::{
+    gather_fleet_containers, load_container_role_overrides, normalize_container_role,
+};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -26,6 +28,33 @@ pub struct DeployTemplateReq {
     pub template_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetContainerRoleReq {
+    pub container_name: String,
+    pub role: String,
+}
+
+fn summarize_roles(containers: &[serde_json::Value]) -> serde_json::Value {
+    let mut frontend = 0usize;
+    let mut backend = 0usize;
+    let mut database = 0usize;
+    let mut worker = 0usize;
+    for c in containers {
+        match c.get("role").and_then(|v| v.as_str()).unwrap_or("backend") {
+            "frontend" => frontend += 1,
+            "database" => database += 1,
+            "worker" => worker += 1,
+            _ => backend += 1,
+        }
+    }
+    serde_json::json!({
+        "frontend": frontend,
+        "backend": backend,
+        "database": database,
+        "worker": worker,
+    })
+}
+
 pub async fn list_all_containers(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -43,6 +72,7 @@ pub async fn list_all_containers(
         .iter()
         .filter(|c| c.get("status").and_then(|v| v.as_str()).map(|s| s.to_lowercase().contains("unhealthy")).unwrap_or(false))
         .count();
+    let by_role = summarize_roles(&all_containers);
 
     Ok(Json(serde_json::json!({
         "generated_at": Utc::now().to_rfc3339(),
@@ -53,8 +83,55 @@ pub async fn list_all_containers(
             "running": running,
             "unhealthy": unhealthy,
             "stopped": total.saturating_sub(running),
+            "by_role": by_role,
         },
         "containers": all_containers,
+    })))
+}
+
+pub async fn set_container_role(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SetContainerRoleReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
+    let claims = verify_user_token(&token, &state.jwt_secret)?;
+    require_operator(&claims)?;
+
+    let cname = req.container_name.trim();
+    if cname.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let mut overrides = load_container_role_overrides(&state).await;
+    let action_role = if req.role.trim().eq_ignore_ascii_case("auto") {
+        overrides.remove(cname);
+        "auto".to_string()
+    } else {
+        let valid = normalize_container_role(&req.role).ok_or(StatusCode::BAD_REQUEST)?;
+        overrides.insert(cname.to_string(), valid.to_string());
+        valid.to_string()
+    };
+
+    let json = serde_json::to_string(&overrides).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state
+        .db
+        .set_setting("container_role_overrides", &json)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state
+        .db
+        .add_audit_log(
+            &claims.email,
+            "container.role",
+            &format!("Set container {cname} tier to {action_role}"),
+        )
+        .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "container_name": cname,
+        "role": action_role,
     })))
 }
 
@@ -68,19 +145,30 @@ pub async fn list_stacks(
     let (_, _, containers) = gather_fleet_containers(&state).await;
     let mut grouped: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
     for c in containers {
-        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("standalone");
-        let stack = name.split('-').next().unwrap_or("standalone").to_string();
+        let stack = c
+            .get("project")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                c.get("name")
+                    .and_then(|v| v.as_str())
+                    .and_then(|n| n.split('-').next())
+                    .unwrap_or("standalone")
+            })
+            .to_string();
         grouped.entry(stack).or_default().push(c);
     }
 
     let stacks: Vec<serde_json::Value> = grouped.into_iter().map(|(name, items)| {
         let running = items.iter().filter(|c| c.get("state").and_then(|v| v.as_str()) == Some("running")).count();
         let host_name = items.first().and_then(|c| c.get("server_name").and_then(|v| v.as_str())).unwrap_or("fleet");
+        let by_role = summarize_roles(&items);
         serde_json::json!({
             "name": name,
             "host_name": host_name,
             "total": items.len(),
             "running": running,
+            "by_role": by_role,
             "containers": items,
         })
     }).collect();

@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UserRecord {
@@ -32,6 +32,43 @@ pub struct ServerRecord {
     pub latest_metrics: serde_json::Value,
 }
 
+fn default_wa_preset() -> String {
+    "generic".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelConfig {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default = "default_wa_preset")]
+    pub wa_preset: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_true")]
+    pub on_container_down: bool,
+    #[serde(default = "default_true")]
+    pub on_resource_high: bool,
+    #[serde(default = "default_true")]
+    pub on_recovery: bool,
+}
+
+impl Default for ChannelConfig {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            wa_preset: default_wa_preset(),
+            api_key: String::new(),
+            on_container_down: true,
+            on_resource_high: true,
+            on_recovery: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NotificationTarget {
     pub id: i64,
@@ -40,6 +77,8 @@ pub struct NotificationTarget {
     pub kind: String,
     pub url: String,
     pub is_enabled: bool,
+    pub config: ChannelConfig,
+    pub last_triggered_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,4 +143,5 @@ pub struct TriggeredAlert {
     pub metric_type: String,
     pub severity: String,
     pub message: String,
+    pub resolved: bool,
 }

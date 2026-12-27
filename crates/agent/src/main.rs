@@ -14,16 +14,16 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 #[derive(Debug, Parser)]
 #[command(name = "monitoring-agent", version, about = "PulseNode Rust host & container agent")]
 struct Cli {
-    /// Base URL of the PulseNode Rust Axum backend (e.g. http://127.0.0.1:8081)
-    #[arg(long, env = "MONITOR_SERVER_URL", default_value = "http://127.0.0.1:8081")]
+    /// Base URL of the PulseNode Rust Web Service (e.g. http://127.0.0.1:8000)
+    #[arg(long, env = "MONITOR_SERVER_URL", default_value = "http://127.0.0.1:8000")]
     server_url: String,
 
-    /// Agent bearer token generated in the Laravel dashboard
+    /// Agent bearer token generated in the PulseNode dashboard
     #[arg(long, env = "MONITOR_AGENT_TOKEN", default_value = "")]
     token: String,
 
     /// Polling interval in seconds
-    #[arg(long, env = "MONITOR_INTERVAL_SECS", default_value_t = 5)]
+    #[arg(long, env = "MONITOR_INTERVAL_SECS", default_value_t = 1)]
     interval: u64,
 
     /// Collect one snapshot and exit

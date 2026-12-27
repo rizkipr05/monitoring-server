@@ -13,6 +13,12 @@ export const ContainersService = {
             { method: 'POST' },
         );
     },
+    setRole(containerName, role) {
+        return api('/api/v1/containers/role', {
+            method: 'PATCH',
+            body: { container_name: containerName, role },
+        });
+    },
     stacks() {
         return api('/api/v1/stacks');
     },

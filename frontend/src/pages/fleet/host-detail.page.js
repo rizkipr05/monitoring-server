@@ -9,7 +9,11 @@ import { FitAddon } from '@xterm/addon-fit';
 
 export function renderHostDetailPage(root, serverId, { navigate, newToken }) {
     let termWs = null;
+    let liveWs = null;
+    let reconnectTimer = null;
     let timer = null;
+    let destroyed = false;
+    let historyList = [];
 
     root.innerHTML = `
     <div class="space-y-5">
@@ -32,7 +36,7 @@ export function renderHostDetailPage(root, serverId, { navigate, newToken }) {
         ${newToken ? `
         <div class="rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-4">
             <div class="font-mono text-xs font-semibold text-emerald-300">Agent Token Generated (shown once)</div>
-            <pre class="mt-2 overflow-x-auto rounded border border-[#162035] bg-[#060a14] p-3 font-mono text-xs text-emerald-300">cargo run -p monitoring-agent -- --server-url ${window.location.origin} --token ${escapeHtml(newToken)} --interval 5</pre>
+            <pre class="mt-2 overflow-x-auto rounded border border-[#162035] bg-[#060a14] p-3 font-mono text-xs text-emerald-300">cargo run -p monitoring-agent -- --server-url ${window.location.origin} --token ${escapeHtml(newToken)} --interval 1</pre>
         </div>` : ''}
 
         <div class="flex gap-6 border-b border-[#162035] font-mono text-xs">
@@ -42,16 +46,20 @@ export function renderHostDetailPage(root, serverId, { navigate, newToken }) {
         </div>
 
         <div id="hd-tab-metrics" class="hd-panel space-y-5">
-            <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                <div class="rounded-lg border border-[#172238] bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">CPU</div><div id="hd-cpu" class="mt-1.5 font-mono text-2xl font-semibold text-cyan-400">0%</div><div id="hd-load" class="mt-1 font-mono text-[11px] text-slate-500">-</div></div>
-                <div class="rounded-lg border border-[#172238] bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Memory</div><div id="hd-mem" class="mt-1.5 font-mono text-2xl font-semibold text-emerald-400">0%</div><div id="hd-mem-b" class="mt-1 font-mono text-[11px] text-slate-500">-</div></div>
-                <div class="rounded-lg border border-[#172238] bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Network</div><div id="hd-net" class="mt-1.5 font-mono text-base font-semibold text-white">↓ 0 / ↑ 0</div><div id="hd-up" class="mt-1.5 font-mono text-[11px] text-slate-500">-</div></div>
-                <div class="rounded-lg border border-[#172238] bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Heartbeat</div><div id="hd-seen" class="mt-1.5 font-mono text-base font-semibold text-white">-</div><div class="mt-1.5 font-mono text-[11px] text-slate-500">rust axum</div></div>
+            <div class="grid grid-cols-2 gap-3 lg:grid-cols-5">
+                <div class="rounded-lg border border-dashed border-fuchsia-500/30 bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">GPU</div><div id="hd-gpu" class="mt-1.5 font-mono text-2xl font-semibold text-fuchsia-400 tabular-nums">N/A</div><div id="hd-gpu-sub" class="mt-1 truncate font-mono text-[11px] text-slate-500">-</div></div>
+                <div class="rounded-lg border border-dashed border-cyan-500/30 bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">CPU</div><div id="hd-cpu" class="mt-1.5 font-mono text-2xl font-semibold text-cyan-400 tabular-nums">0%</div><div id="hd-load" class="mt-1 font-mono text-[11px] text-slate-500">-</div></div>
+                <div class="rounded-lg border border-dashed border-violet-500/30 bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">RAM / Memory</div><div id="hd-mem" class="mt-1.5 font-mono text-2xl font-semibold text-emerald-400 tabular-nums">0%</div><div id="hd-mem-b" class="mt-1 font-mono text-[11px] text-slate-500">-</div></div>
+                <div class="rounded-lg border border-dashed border-amber-500/30 bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Storage</div><div id="hd-disk" class="mt-1.5 font-mono text-2xl font-semibold text-amber-300 tabular-nums">0%</div><div id="hd-up" class="mt-1 font-mono text-[11px] text-slate-500">Uptime: -</div></div>
+                <div class="rounded-lg border border-dashed border-emerald-500/30 bg-[#0a101d] px-4 py-3.5"><div class="text-[10px] font-semibold uppercase tracking-widest text-slate-500">Network I/O</div><div id="hd-net" class="mt-1.5 font-mono text-base font-semibold text-white tabular-nums">↓ 0 / ↑ 0</div><div id="hd-seen" class="mt-1.5 font-mono text-[11px] text-slate-500">WS Live · 1s</div></div>
             </div>
 
             <div class="grid gap-5 lg:grid-cols-12">
                 <div class="rounded-lg border border-[#172238] bg-[#090f1d] p-5 lg:col-span-7">
-                    <div class="mb-3 font-mono text-[11px] font-semibold uppercase tracking-widest text-slate-400">CPU &amp; Memory History</div>
+                    <div class="mb-3 flex items-center justify-between font-mono text-[11px] text-slate-400">
+                        <span class="font-semibold uppercase tracking-widest">Real-Time GPU, CPU &amp; RAM History</span>
+                        <span class="space-x-3"><span class="text-fuchsia-400">● GPU</span><span class="text-cyan-400">● CPU</span><span class="text-emerald-400">● RAM</span></span>
+                    </div>
                     <svg id="hd-chart" viewBox="0 0 600 180" class="h-44 w-full"></svg>
                 </div>
                 <div class="rounded-lg border border-[#172238] bg-[#090f1d] p-5 lg:col-span-5">
@@ -130,39 +138,51 @@ export function renderHostDetailPage(root, serverId, { navigate, newToken }) {
         }));
     }
 
+    function drawChart(hist) {
+        const svg = root.querySelector('#hd-chart');
+        if (!hist.length) {
+            svg.innerHTML = `<text x="300" y="95" text-anchor="middle" fill="#64748b" font-size="12" font-family="monospace">Waiting for telemetry snapshots...</text>`;
+            return;
+        }
+        const pts = (key) => hist.map((p, i) => {
+            const x = hist.length === 1 ? 300 : 20 + (i / (hist.length - 1)) * 560;
+            const y = 165 - (Math.min(100, Math.max(0, Number(p[key] || 0))) / 100) * 145;
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(' ');
+        svg.innerHTML = `
+            <polyline fill="none" stroke="#e879f9" stroke-width="2" points="${pts('gpu_percent')}" />
+            <polyline fill="none" stroke="#22d3ee" stroke-width="2" points="${pts('cpu_percent')}" />
+            <polyline fill="none" stroke="#34d399" stroke-width="2" points="${pts('memory_percent')}" />`;
+    }
+
     async function load() {
         try {
             const d = await FleetService.serverDetail(serverId);
             const s = d.server;
             const m = s.latest_metrics || {};
+            const gpu0 = (m.gpus && m.gpus[0]) || null;
             root.querySelector('#hd-name').textContent = s.name;
             root.querySelector('#hd-status').textContent = s.status;
             root.querySelector('#hd-meta').textContent = [s.hostname || 'pending', s.ip_address || 'no ip', s.os_name, s.arch].filter(Boolean).join(' · ');
+            root.querySelector('#hd-gpu').textContent = gpu0 ? `${Number(gpu0.usage_percent || 0).toFixed(0)}%` : 'N/A';
+            root.querySelector('#hd-gpu-sub').textContent = gpu0 ? `${gpu0.name}${gpu0.temperature_c != null ? ' · ' + gpu0.temperature_c + '°C' : ''}` : 'no GPU';
             root.querySelector('#hd-cpu').textContent = `${Number(m.cpu_percent || 0).toFixed(1)}%`;
             root.querySelector('#hd-load').textContent = m.load_avg ? `Load: ${m.load_avg.one.toFixed(2)}, ${m.load_avg.five.toFixed(2)}` : 'Load: n/a';
             root.querySelector('#hd-mem').textContent = `${Number(m.memory_percent || 0).toFixed(1)}%`;
             root.querySelector('#hd-mem-b').textContent = m.memory_total_bytes ? `${formatBytes(m.memory_used_bytes)} / ${formatBytes(m.memory_total_bytes)}` : '-';
-            root.querySelector('#hd-net').textContent = `↓ ${formatBytes(m.net_rx_bps || 0)}/s · ↑ ${formatBytes(m.net_tx_bps || 0)}/s`;
+            root.querySelector('#hd-disk').textContent = `${Number(m.disk_percent || 0).toFixed(1)}%`;
             root.querySelector('#hd-up').textContent = `Uptime: ${formatDuration(s.uptime_seconds)}`;
-            root.querySelector('#hd-seen').textContent = s.last_seen_human;
+            root.querySelector('#hd-net').textContent = `↓ ${formatBytes(m.net_rx_bps || 0)}/s · ↑ ${formatBytes(m.net_tx_bps || 0)}/s`;
+            root.querySelector('#hd-seen').textContent = `WS Live · ${s.last_seen_human}`;
 
-            const hist = d.history || [];
-            const svg = root.querySelector('#hd-chart');
-            if (!hist.length) {
-                svg.innerHTML = `<text x="300" y="95" text-anchor="middle" fill="#64748b" font-size="12" font-family="monospace">Waiting for telemetry snapshots...</text>`;
-            } else {
-                const pts = (key) => hist.map((p, i) => {
-                    const x = hist.length === 1 ? 300 : 20 + (i / (hist.length - 1)) * 560;
-                    const y = 165 - (Math.min(100, Math.max(0, Number(p[key] || 0))) / 100) * 145;
-                    return `${x.toFixed(1)},${y.toFixed(1)}`;
-                }).join(' ');
-                svg.innerHTML = `<polyline fill="none" stroke="#22d3ee" stroke-width="2" points="${pts('cpu_percent')}" /><polyline fill="none" stroke="#34d399" stroke-width="2" points="${pts('memory_percent')}" />`;
-            }
+            const gPct = gpu0 ? Number(gpu0.usage_percent || 0) : 0;
+            historyList = (d.history || []).map((pt) => ({ ...pt, gpu_percent: pt.gpu_percent ?? gPct }));
+            drawChart(historyList);
 
             root.querySelector('#hd-disks').innerHTML = (m.disks || []).map((dk) => `
                 <div>
-                    <div class="mb-1 flex justify-between font-mono text-[11px]"><span class="text-slate-200">${escapeHtml(dk.mount_point)}</span><span class="text-slate-400">${Number(dk.usage_percent || 0).toFixed(1)}%</span></div>
-                    <div class="h-1.5 overflow-hidden rounded-full bg-[#152036]"><div class="h-full bg-emerald-400" style="width:${dk.usage_percent || 0}%"></div></div>
+                    <div class="mb-1 flex justify-between font-mono text-[11px]"><span class="text-slate-200">${escapeHtml(dk.mount_point)}</span><span class="text-slate-400">${formatBytes(dk.used_bytes)} / ${formatBytes(dk.total_bytes)} (${Number(dk.usage_percent || 0).toFixed(1)}%)</span></div>
+                    <div class="h-1.5 overflow-hidden rounded-full bg-[#152036]"><div class="h-full bg-amber-400" style="width:${dk.usage_percent || 0}%"></div></div>
                 </div>`).join('') || '<p class="font-mono text-slate-500">No disks reported.</p>';
 
             root.querySelector('#hd-procs').innerHTML = (m.top_processes || []).map((p) => `
@@ -170,6 +190,43 @@ export function renderHostDetailPage(root, serverId, { navigate, newToken }) {
 
             root.querySelector('#hd-services').innerHTML = (m.services || []).map((sv) => `
                 <div class="flex justify-between rounded border border-[#162035] bg-[#060a14] px-3 py-1.5 font-mono"><span>${escapeHtml(sv.name)}</span><span class="${sv.status === 'running' ? 'text-emerald-400' : 'text-slate-500'}">${escapeHtml(sv.status)}</span></div>`).join('') || '<p class="font-mono text-slate-500">No service telemetry.</p>';
+        } catch {}
+    }
+
+    function connectLiveWs() {
+        if (destroyed) return;
+        try {
+            liveWs = WsService.connectTelemetry((evt) => {
+                try {
+                    const msg = JSON.parse(evt.data);
+                    if (msg.type === 'telemetry' && String(msg.server_id) === String(serverId)) {
+                        const gpu0 = (msg.gpus && msg.gpus[0]) || null;
+                        const gPct = gpu0 ? Number(gpu0.usage_percent || 0) : 0;
+                        root.querySelector('#hd-status').textContent = msg.status;
+                        root.querySelector('#hd-gpu').textContent = gpu0 ? `${gPct.toFixed(0)}%` : 'N/A';
+                        root.querySelector('#hd-gpu-sub').textContent = gpu0 ? `${gpu0.name}${gpu0.temperature_c != null ? ' · ' + gpu0.temperature_c + '°C' : ''}` : 'no GPU';
+                        root.querySelector('#hd-cpu').textContent = `${Number(msg.cpu_percent || 0).toFixed(1)}%`;
+                        root.querySelector('#hd-load').textContent = `Load: ${Number(msg.load_one || 0).toFixed(2)}`;
+                        root.querySelector('#hd-mem').textContent = `${Number(msg.memory_percent || 0).toFixed(1)}%`;
+                        root.querySelector('#hd-mem-b').textContent = msg.memory_total_bytes ? `${formatBytes(msg.memory_used_bytes)} / ${formatBytes(msg.memory_total_bytes)}` : '-';
+                        root.querySelector('#hd-disk').textContent = `${Number(msg.disk_percent || 0).toFixed(1)}%`;
+                        root.querySelector('#hd-up').textContent = `Uptime: ${formatDuration(msg.uptime_seconds)}`;
+                        root.querySelector('#hd-net').textContent = `↓ ${formatBytes(msg.net_rx_bps || 0)}/s · ↑ ${formatBytes(msg.net_tx_bps || 0)}/s`;
+                        root.querySelector('#hd-seen').textContent = `WS Live · ${msg.time || 'now'}`;
+
+                        historyList.push({
+                            time: msg.time,
+                            cpu_percent: msg.cpu_percent,
+                            memory_percent: msg.memory_percent,
+                            disk_percent: msg.disk_percent,
+                            gpu_percent: gPct,
+                        });
+                        if (historyList.length > 40) historyList.shift();
+                        drawChart(historyList);
+                    }
+                } catch {}
+            });
+            liveWs.onclose = () => { if (!destroyed) reconnectTimer = setTimeout(connectLiveWs, 1500); };
         } catch {}
     }
 
@@ -185,9 +242,13 @@ export function renderHostDetailPage(root, serverId, { navigate, newToken }) {
     });
 
     load();
-    timer = setInterval(load, 3000);
+    connectLiveWs();
+    timer = setInterval(load, 15000);
     return () => {
+        destroyed = true;
         if (termWs) termWs.close();
+        if (liveWs) liveWs.close();
+        if (reconnectTimer) clearTimeout(reconnectTimer);
         if (timer) clearInterval(timer);
     };
 }
