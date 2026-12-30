@@ -19,8 +19,6 @@ import { renderEnvironmentPage } from './pages/automation/environment.page.js';
 import { renderAlertsPage } from './pages/automation/alerts.page.js';
 import { renderBackupsPage } from './pages/automation/backups.page.js';
 import { renderUsersPage } from './pages/platform/users.page.js';
-import { renderAuthenticationPage } from './pages/platform/authentication.page.js';
-import { renderRegistriesPage } from './pages/platform/registries.page.js';
 import { renderAuditLogPage } from './pages/platform/audit-log.page.js';
 import { renderSettingsPage } from './pages/platform/settings.page.js';
 
@@ -98,8 +96,6 @@ function route() {
         case 'alerts': cleanupFn = renderAlertsPage(root); break;
         case 'backups': cleanupFn = renderBackupsPage(root); break;
         case 'users': cleanupFn = renderUsersPage(root); break;
-        case 'authentication': cleanupFn = renderAuthenticationPage(root); break;
-        case 'registries': cleanupFn = renderRegistriesPage(root); break;
         case 'audit-log': cleanupFn = renderAuditLogPage(root); break;
         case 'settings': cleanupFn = renderSettingsPage(root); break;
         default: cleanupFn = renderDashboardPage(root, { onAddHost: handleAddHost }); break;

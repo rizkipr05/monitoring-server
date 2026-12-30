@@ -1,5 +1,6 @@
 import { isOperatorOrAbove } from '../../core/api.js';
 import { escapeHtml } from '../../core/format.js';
+import { toastError, toastSuccess } from '../../core/notify.js';
 import { ContainersService } from '../../services/containers.service.js';
 
 export function renderTemplatesPage(root) {
@@ -45,7 +46,13 @@ export function renderTemplatesPage(root) {
                     msg.textContent = 'Deploying via Rust backend...';
                     try {
                         const res = await ContainersService.deployTemplate(btn.dataset.id);
-                        msg.textContent = res.message || 'Deployed!';
+                        const detail = res.message || 'Container berhasil di-deploy!';
+                        msg.textContent = detail;
+                        if (res.ok === false) {
+                            toastError(detail, 'Deploy Gagal');
+                        } else {
+                            toastSuccess(detail, 'Template Di-deploy');
+                        }
                     } catch (err) {
                         msg.textContent = `Deploy failed: ${err.message}`;
                     }

@@ -1,4 +1,5 @@
 import { isAdmin } from '../../core/api.js';
+import { toastSuccess } from '../../core/notify.js';
 import { PlatformService } from '../../services/platform.service.js';
 
 export function renderSettingsPage(root) {
@@ -31,7 +32,8 @@ export function renderSettingsPage(root) {
         e.preventDefault();
         const fd = new FormData(e.target);
         await PlatformService.saveSettings({ cluster_name: fd.get('cluster_name'), stale_seconds: Number(fd.get('stale_seconds')) });
-        root.querySelector('#set-msg').textContent = 'Settings saved in Rust SQLite store.';
+        root.querySelector('#set-msg').textContent = 'Pengaturan disimpan ke PostgreSQL.';
+        toastSuccess('Pengaturan cluster berhasil disimpan.', 'Settings Disimpan');
     });
 
     return () => {};

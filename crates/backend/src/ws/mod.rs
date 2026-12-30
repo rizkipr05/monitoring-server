@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use pulsenode_shared::{AgentRpcRequest, AgentRpcResponse};
 use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -16,6 +17,8 @@ pub struct WsAuthQuery {
     pub token: Option<String>,
     pub runtime: Option<String>,
     pub q: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
 }
 
 pub async fn ws_telemetry(
@@ -136,17 +139,106 @@ pub async fn ws_terminal(
     let claims = verify_user_token(&token, &state.jwt_secret)?;
     require_operator(&claims)?;
 
-    Ok(ws.on_upgrade(move |socket| handle_terminal_ws(socket, state, server_id, claims.email)))
+    let cols = query.cols.unwrap_or(120);
+    let rows = query.rows.unwrap_or(32);
+    Ok(ws.on_upgrade(move |socket| handle_terminal_ws(socket, state, server_id, claims.email, cols, rows)))
 }
 
-async fn handle_terminal_ws(mut socket: WebSocket, state: AppState, server_id: i64, user_email: String) {
+async fn handle_ssh_pty_ws(
+    mut socket: WebSocket,
+    mut child: tokio::process::Child,
+) {
+    let Some(mut stdin) = child.stdin.take() else { return; };
+    let Some(mut stdout) = child.stdout.take() else { return; };
+    let mut stderr = child.stderr.take();
+
+    let mut out_buf = [0u8; 4096];
+    let mut err_buf = [0u8; 2048];
+
+    loop {
+        tokio::select! {
+            res = stdout.read(&mut out_buf) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let txt = String::from_utf8_lossy(&out_buf[..n]).into_owned();
+                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            res = async {
+                match stderr.as_mut() {
+                    Some(e) => e.read(&mut err_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(n) = res {
+                    if n > 0 {
+                        let txt = String::from_utf8_lossy(&err_buf[..n]).into_owned();
+                        let _ = socket.send(Message::Text(txt.into())).await;
+                    }
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if stdin.write_all(text.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stdin.flush().await;
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if stdin.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        let _ = stdin.flush().await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = child.kill().await;
+}
+
+async fn handle_terminal_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    server_id: i64,
+    user_email: String,
+    cols: u16,
+    rows: u16,
+) {
+    let server_rec = state.db.find_server_by_id(server_id).await.ok().flatten();
+    if let Some(ref srv) = server_rec {
+        let has_ssh_creds = srv.ssh_host.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            && srv.ssh_user.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if srv.connection_mode == "ssh" || has_ssh_creds {
+            match crate::services::ssh_manager::spawn_ssh_pty_child(srv, &state.jwt_secret, cols, rows) {
+                Ok(child) => {
+                    handle_ssh_pty_ws(socket, child).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = socket.send(Message::Text(format!("\r\n\x1b[31mSSH error: {e}\x1b[0m\r\n").into())).await;
+                    return;
+                }
+            }
+        }
+    }
+
     let session_id = Uuid::new_v4().to_string();
     let (term_tx, mut term_rx) = mpsc::channel::<AgentRpcResponse>(64);
     state.terminal_sessions.write().await.insert(session_id.clone(), term_tx);
 
     let mode = if state.has_agent(server_id).await { "remote-agent" } else { "local-host" };
+    let label = server_rec.as_ref().map(|s| s.name.as_str()).unwrap_or("node");
     let banner = format!(
-        "\r\n\x1b[36mPulseNode Web Terminal\x1b[0m | server=#{server_id} | mode={mode} | user={user_email}\r\n$ "
+        "\r\n\x1b[36mPulseNode Web Terminal\x1b[0m | server=#{server_id} ({label}) | mode={mode} | user={user_email}\r\n$ "
     );
     let _ = socket.send(Message::Text(banner.into())).await;
 
@@ -179,6 +271,15 @@ async fn handle_terminal_ws(mut socket: WebSocket, state: AppState, server_id: i
                                             session_id: session_id.clone(),
                                             command: cmd,
                                         }).await;
+                                    } else if let Some(srv) = state.db.find_server_by_id(server_id).await.ok().flatten().filter(|s| s.connection_mode == "ssh") {
+                                        let output = match crate::services::ssh_manager::run_ssh_on_server(&srv, &state.jwt_secret, &cmd).await {
+                                            Ok(out) => if out.trim().is_empty() { "(ok)".into() } else { out.trim_end().to_string() },
+                                            Err(e) => format!("SSH error: {e}"),
+                                        };
+                                        let normalized = output.replace('\n', "\r\n");
+                                        if socket.send(Message::Text(format!("{normalized}\r\n$ ").into())).await.is_err() {
+                                            break;
+                                        }
                                     } else {
                                         let output = execute_local_shell(&cmd).await;
                                         let normalized = output.replace('\n', "\r\n");
@@ -256,6 +357,11 @@ async fn handle_logs_ws(
                             vec![format!("[error] {}", error.unwrap_or_else(|| "Unable to fetch logs".into()))]
                         }
                         _ => vec!["[error] Agent RPC failed".into()],
+                    }
+                } else if let Some(srv) = state.db.find_server_by_id(server_id).await.ok().flatten().filter(|s| s.connection_mode == "ssh") {
+                    match crate::services::ssh_manager::fetch_ssh_container_logs(&srv, &state.jwt_secret, &runtime, &container_id, 100).await {
+                        Ok(l) => l,
+                        Err(e) => vec![format!("[ssh-error] {e}")],
                     }
                 } else {
                     match fetch_local_container_logs(&runtime, &container_id, 100).await {

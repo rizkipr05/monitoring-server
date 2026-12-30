@@ -1,5 +1,6 @@
 import { isOperatorOrAbove } from '../../core/api.js';
 import { escapeHtml } from '../../core/format.js';
+import { confirmAction, toastSuccess } from '../../core/notify.js';
 import { NetworkService } from '../../services/network.service.js';
 
 export function renderProxyPage(root) {
@@ -48,7 +49,15 @@ export function renderProxyPage(root) {
                 : '<tr><td colspan="4" class="px-4 py-10 text-center font-mono text-xs text-slate-500">No proxy routes or exposed container ports found.</td></tr>';
 
             body.querySelectorAll('.px-del').forEach((b) => b.addEventListener('click', async () => {
+                const ok = await confirmAction({
+                    title: 'Hapus Proxy Route?',
+                    message: 'Route proxy yang dipilih akan dihapus permanen.',
+                    confirmText: 'Hapus Route',
+                    danger: true,
+                });
+                if (!ok) return;
                 await NetworkService.deleteProxy(b.dataset.id);
+                toastSuccess('Proxy route berhasil dihapus.');
                 load();
             }));
         } catch {}
@@ -57,7 +66,9 @@ export function renderProxyPage(root) {
     root.querySelector('#px-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
-        await NetworkService.createProxy({ domain: fd.get('domain'), upstream: fd.get('upstream'), tls: Boolean(fd.get('tls')) });
+        const domain = fd.get('domain');
+        await NetworkService.createProxy({ domain, upstream: fd.get('upstream'), tls: Boolean(fd.get('tls')) });
+        toastSuccess(`Proxy route "${domain}" berhasil ditambahkan.`);
         e.target.reset();
         load();
     });

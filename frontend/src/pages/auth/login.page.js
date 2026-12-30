@@ -21,10 +21,6 @@ export function renderLoginPage(root, { navigate }) {
                     <button type="submit" class="w-full rounded-md bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400">Sign in</button>
                 </form>
             </div>
-            <div class="mt-4 flex items-center justify-between font-mono text-[11px] text-slate-500">
-                <span>demo: admin@monitoring.local / password</span>
-                <a href="/register" data-link class="text-cyan-400 hover:underline">register</a>
-            </div>
         </div>
     </div>`;
 

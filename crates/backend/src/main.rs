@@ -37,6 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = DbPool::connect(&cfg.database_url).await?;
     db.seed_defaults().await?;
     let state = AppState::new(db, cfg.jwt_secret);
+    services::ssh_manager::spawn_ssh_poller(state.clone());
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -52,11 +53,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/auth/register", post(handlers::auth::register))
         .route("/api/v1/auth/me", get(handlers::auth::me))
         .route("/api/v1/users", get(handlers::auth::list_users).post(handlers::auth::create_user))
-        .route("/api/v1/users/{id}", patch(handlers::auth::update_user))
+        .route("/api/v1/users/{id}", patch(handlers::auth::update_user).delete(handlers::auth::delete_user))
         .route("/api/v1/ingest", post(handlers::fleet::ingest_telemetry))
         .route("/api/v1/overview", get(handlers::fleet::overview))
         .route("/api/v1/resources", get(handlers::fleet::resources_view))
         .route("/api/v1/servers", post(handlers::fleet::create_server))
+        .route("/api/v1/servers/test-ssh", post(handlers::fleet::test_ssh_server))
         .route("/api/v1/servers/{id}", get(handlers::fleet::server_detail).delete(handlers::fleet::delete_server))
         .route("/api/v1/containers", get(handlers::containers::list_all_containers))
         .route("/api/v1/containers/role", patch(handlers::containers::set_container_role))
@@ -80,6 +82,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/notifications/{id}/test", post(handlers::automation::test_notification))
         .route("/api/v1/notifications/{id}", delete(handlers::automation::delete_notification))
         .route("/api/v1/backups", get(handlers::automation::list_backups).post(handlers::automation::create_backup))
+        .route("/api/v1/backups/containers", get(handlers::automation::list_db_containers))
+        .route("/api/v1/backups/containers/{server_id}/{container}/schema", get(handlers::automation::inspect_db_container_schema))
+        .route("/api/v1/backups/{name}/view", get(handlers::automation::view_backup))
+        .route("/api/v1/backups/{name}/download", get(handlers::automation::download_backup))
         .route("/api/v1/backups/{name}", delete(handlers::automation::delete_backup))
         .route("/api/v1/registries", get(handlers::platform::list_registries).post(handlers::platform::create_registry))
         .route("/api/v1/registries/{id}", delete(handlers::platform::delete_registry))

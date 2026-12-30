@@ -7,8 +7,8 @@ export const WsService = {
         return ws;
     },
 
-    connectTerminal(serverId, { onOpen, onData, onClose, onError }) {
-        const ws = new WebSocket(`${wsBaseUrl()}/ws/terminal/${serverId}?token=${encodeURIComponent(getToken())}`);
+    connectTerminal(serverId, { cols = 120, rows = 32, onOpen, onData, onClose, onError }) {
+        const ws = new WebSocket(`${wsBaseUrl()}/ws/terminal/${serverId}?token=${encodeURIComponent(getToken())}&cols=${cols}&rows=${rows}`);
         ws.onopen = () => onOpen?.();
         ws.onmessage = (evt) => onData?.(evt.data);
         ws.onclose = () => onClose?.();

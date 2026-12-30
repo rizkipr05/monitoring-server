@@ -34,8 +34,17 @@ export const AutomationService = {
     listBackups() {
         return api('/api/v1/backups');
     },
-    createBackup() {
-        return api('/api/v1/backups', { method: 'POST' });
+    listDbContainers() {
+        return api('/api/v1/backups/containers');
+    },
+    inspectDbSchema(serverId, containerName) {
+        return api(`/api/v1/backups/containers/${serverId}/${encodeURIComponent(containerName)}/schema`);
+    },
+    createBackup(payload = null) {
+        return api('/api/v1/backups', { method: 'POST', body: payload || {} });
+    },
+    viewBackup(name) {
+        return api(`/api/v1/backups/${encodeURIComponent(name)}/view`);
     },
     deleteBackup(name) {
         return api(`/api/v1/backups/${encodeURIComponent(name)}`, { method: 'DELETE' });

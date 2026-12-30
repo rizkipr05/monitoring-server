@@ -30,6 +30,13 @@ pub struct ServerRecord {
     pub uptime_seconds: Option<i64>,
     pub last_seen_at: Option<String>,
     pub latest_metrics: serde_json::Value,
+    pub provider: String,
+    pub connection_mode: String,
+    pub ssh_host: Option<String>,
+    pub ssh_port: i64,
+    pub ssh_user: Option<String>,
+    #[serde(skip_serializing)]
+    pub ssh_password: Option<String>,
 }
 
 fn default_wa_preset() -> String {

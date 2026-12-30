@@ -214,6 +214,126 @@ pub fn parse_compose_labels(labels: &str) -> (Option<String>, Option<String>) {
     (project, service)
 }
 
+const VIRTUAL_FS_TYPES: &[&str] = &[
+    "tmpfs", "devtmpfs", "squashfs", "overlay", "overlay2", "fuse.snapfuse",
+    "snapfuse", "rootfs", "proc", "sysfs", "devpts", "cgroup", "cgroup2",
+    "mqueue", "hugetlbfs", "debugfs", "tracefs", "securityfs", "pstore",
+    "efivarfs", "autofs", "rpc_pipefs", "nfsd", "binfmt_misc", "configfs",
+    "fusectl", "nsfs", "ramfs",
+];
+
+const VIRTUAL_MOUNT_PREFIXES: &[&str] = &[
+    "/snap", "/usr/src/", "/usr/lib/wsl", "/usr/lib/modules", "/mnt/wsl",
+    "/init", "/proc", "/sys", "/dev", "/run", "/var/lib/docker",
+];
+
+/// Return true if a mounted filesystem represents real persistent storage rather than
+/// a virtual, pseudo, read-only snap/kernel-header, or WSL internal mount.
+pub fn is_real_disk_mount(name: &str, file_system: &str, mount_point: &str) -> bool {
+    let fs = file_system.trim().to_ascii_lowercase();
+    if VIRTUAL_FS_TYPES.iter().any(|v| fs == *v) {
+        return false;
+    }
+
+    let nm = name.trim().to_ascii_lowercase();
+    if nm == "none" || nm == "rootfs" || nm == "snapfuse" || nm == "drivers" || nm == "tmpfs" || nm == "udev" {
+        return false;
+    }
+
+    let mp = mount_point.trim();
+    if mp.is_empty() {
+        return false;
+    }
+    if VIRTUAL_MOUNT_PREFIXES.iter().any(|p| mp == *p || mp.starts_with(&format!("{p}/")) || (*p).ends_with('/') && mp.starts_with(p)) {
+        return false;
+    }
+
+    true
+}
+
+/// Filter virtual/read-only mounts and deduplicate bind mounts sharing the same underlying device.
+pub fn filter_and_dedup_disks(disks: &[DiskMetrics]) -> Vec<DiskMetrics> {
+    let mut candidates: Vec<DiskMetrics> = disks
+        .iter()
+        .filter(|d| d.total_bytes > 0 && is_real_disk_mount(&d.name, &d.file_system, &d.mount_point))
+        .cloned()
+        .collect();
+
+    // Sort `/` first, then shorter mount paths alphabetically so canonical mounts win over bind mounts.
+    candidates.sort_by(|a, b| {
+        let a_root = a.mount_point == "/";
+        let b_root = b.mount_point == "/";
+        b_root
+            .cmp(&a_root)
+            .then_with(|| a.mount_point.len().cmp(&b.mount_point.len()))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+
+    let mut seen_devices = std::collections::HashSet::new();
+    let mut seen_mounts = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    for dk in candidates {
+        if !seen_mounts.insert(dk.mount_point.clone()) {
+            continue;
+        }
+        let dev_key = dk.name.trim().trim_end_matches("\\134").to_ascii_lowercase();
+        if !dev_key.is_empty() && !seen_devices.insert(dev_key) {
+            continue;
+        }
+        out.push(dk);
+    }
+
+    out
+}
+
+/// Compute aggregate `(usage_percent, used_bytes, total_bytes)` over filtered physical disks.
+pub fn summarize_disks(disks: &[DiskMetrics]) -> (f64, u64, u64) {
+    let filtered = filter_and_dedup_disks(disks);
+    let used: u64 = filtered.iter().map(|d| d.used_bytes).sum();
+    let total: u64 = filtered.iter().map(|d| d.total_bytes).sum();
+    let pct = if total > 0 {
+        ((used as f64 / total as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    (pct, used, total)
+}
+
+/// Return true if a container name carries Docker Compose's `<12-hex>_` staging prefix.
+pub fn is_ephemeral_compose_temp_name(name: &str) -> bool {
+    let clean = name.trim().trim_start_matches('/');
+    let bytes = clean.as_bytes();
+    bytes.len() > 13 && bytes[12] == b'_' && bytes[..12].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Strip leading `<12-hex>_` Compose staging prefix to get a stable alert identity.
+pub fn canonical_container_key(name: &str) -> String {
+    let normalized = normalize_container_name(name);
+    if is_ephemeral_compose_temp_name(&normalized) {
+        normalized[13..].to_string()
+    } else {
+        normalized
+    }
+}
+
+/// Normalize comma-separated Docker container `Names` to the cleanest display name.
+pub fn normalize_container_name(raw_name: &str) -> String {
+    let parts: Vec<&str> = raw_name
+        .split(',')
+        .map(|s| s.trim().trim_start_matches('/'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return "unnamed".to_string();
+    }
+    if let Some(clean) = parts.iter().find(|p| !is_ephemeral_compose_temp_name(p)) {
+        (*clean).to_string()
+    } else {
+        parts[0].to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthClaims {
     pub sub: i64,
@@ -287,4 +407,57 @@ pub enum AgentRpcResponse {
     TerminalOutput { session_id: String, output: String, exit_code: Option<i32> },
     ContainerActionResult { request_id: String, ok: bool, message: String },
     ContainerLogsResult { request_id: String, ok: bool, lines: Vec<String>, error: Option<String> },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_disk(name: &str, fs: &str, mount: &str, used: u64, total: u64) -> DiskMetrics {
+        let pct = if total > 0 { ((used as f64 / total as f64) * 10000.0).round() / 100.0 } else { 0.0 };
+        DiskMetrics {
+            name: name.to_string(),
+            mount_point: mount.to_string(),
+            file_system: fs.to_string(),
+            total_bytes: total,
+            available_bytes: total.saturating_sub(used),
+            used_bytes: used,
+            usage_percent: pct,
+        }
+    }
+
+    #[test]
+    fn filters_wsl_snap_overlay_and_duplicate_mounts() {
+        let raw = vec![
+            mk_disk("none", "overlay", "/usr/lib/modules/6.18.58", 0, 16_000_000_000),
+            mk_disk("/dev/sdb", "ext4", "/usr/src/linux-headers-6.18.58.1-microsoft-standard-WSL2", 101_527_552, 101_527_552),
+            mk_disk("drivers", "9p", "/usr/lib/wsl/drivers", 1_366_000_000_000, 1_999_000_000_000),
+            mk_disk("/dev/sdd", "ext4", "/var/lib/docker", 131_000_000_000, 1_081_000_000_000),
+            mk_disk("/dev/sdd", "ext4", "/mnt/wslg/distro", 131_000_000_000, 1_081_000_000_000),
+            mk_disk("/dev/sdd", "ext4", "/", 131_000_000_000, 1_081_000_000_000),
+            mk_disk("C:\\134", "9p", "/mnt/c", 1_366_000_000_000, 1_999_000_000_000),
+            mk_disk("D:\\134", "9p", "/mnt/d", 676_000_000_000, 4_000_000_000_000),
+            mk_disk("snapfuse", "fuse.snapfuse", "/snap/core24/2322", 70_000_000, 70_000_000),
+        ];
+
+        let filtered = filter_and_dedup_disks(&raw);
+        let mounts: Vec<&str> = filtered.iter().map(|d| d.mount_point.as_str()).collect();
+        assert_eq!(mounts, vec!["/", "/mnt/c", "/mnt/d"]);
+
+        let (pct, used, total) = summarize_disks(&raw);
+        assert_eq!(used, 2_173_000_000_000);
+        assert_eq!(total, 7_080_000_000_000);
+        assert_eq!(pct, 30.7);
+    }
+
+    #[test]
+    fn normalizes_compose_container_names_and_keys() {
+        assert_eq!(
+            normalize_container_name("97336b77dfbc_monter-wa-notif,monter-wa-notif"),
+            "monter-wa-notif"
+        );
+        assert!(is_ephemeral_compose_temp_name("0483bfc450bd_monter-dil-worker"));
+        assert!(!is_ephemeral_compose_temp_name("monter-dil-worker"));
+        assert_eq!(canonical_container_key("0483bfc450bd_monter-dil-worker"), "monter-dil-worker");
+    }
 }

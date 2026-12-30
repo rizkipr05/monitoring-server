@@ -1,3 +1,4 @@
+import { confirmAction, toastError, toastSuccess } from '../../core/notify.js';
 import { isOperatorOrAbove } from '../../core/api.js';
 import { escapeHtml } from '../../core/format.js';
 import {
@@ -14,6 +15,7 @@ import { createLogsModal } from '../../components/logs-modal.js';
 export function renderContainersPage(root) {
     let payload = null;
     let roleFilter = 'all';
+    let serverFilter = 'all';
     let viewMode = 'hostinger';
     let openMenuProject = null;
     let showProxyBanner = true;
@@ -62,6 +64,9 @@ export function renderContainersPage(root) {
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
+                    <select id="c-srv-filter" class="rounded-lg border border-[#18233a] bg-[#070b15] px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-indigo-500/50 focus:outline-none">
+                        <option value="all">Semua Server</option>
+                    </select>
                     <div class="relative">
                         <svg class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                             <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
@@ -165,32 +170,61 @@ export function renderContainersPage(root) {
 
         containerEl.querySelectorAll('.c-proj-act').forEach((btn) => {
             btn.addEventListener('click', async () => {
-                const proj = btn.dataset.proj;
+                const projKey = btn.dataset.proj;
                 const act = btn.dataset.act;
                 openMenuProject = null;
                 const items = (payload?.containers || []).filter(
-                    (c) => (c.project || 'standalone') === proj,
+                    (c) => `${c.server_id || 1}::${c.project || (c.name.includes('-') ? c.name.split('-')[0] : 'standalone')}` === projKey,
                 );
-                if (act === 'remove' && !window.confirm(`Hapus permanen semua ${items.length} container di project "${proj}"?`)) {
-                    draw();
-                    return;
+                const projLabel = items[0]?.project || projKey;
+                if (act === 'remove') {
+                    const ok = await confirmAction({
+                        title: `Hapus Project "${projLabel}"?`,
+                        message: `Semua ${items.length} container di project "${projLabel}" akan dihentikan dan dihapus permanen (docker rm -f).`,
+                        confirmText: 'Ya, Hapus Semua',
+                        danger: true,
+                    });
+                    if (!ok) {
+                        draw();
+                        return;
+                    }
                 }
-                await Promise.all(
+                const results = await Promise.all(
                     items.map((c) => ContainersService.action(c.server_id || 1, c.id, act, c.runtime)),
                 );
+                const failed = results.filter((r) => r && r.ok === false);
+                if (failed.length) {
+                    toastError(failed[0].message || 'Sebagian aksi project gagal');
+                } else {
+                    const verb = act === 'remove' ? 'dihapus' : `di-${act}`;
+                    toastSuccess(`${items.length} container pada project "${projLabel}" berhasil ${verb}.`);
+                }
                 await refresh();
             });
         });
 
         containerEl.querySelectorAll('.c-act-btn').forEach((btn) => {
             btn.addEventListener('click', async () => {
-                if (btn.dataset.act === 'remove') {
-                    const cname = btn.dataset.cname || btn.dataset.cid;
-                    if (!window.confirm(`Yakin ingin menghapus permanen container "${cname}"?`)) return;
+                const act = btn.dataset.act;
+                const cname = btn.dataset.cname || btn.dataset.cid;
+                if (act === 'remove') {
+                    const ok = await confirmAction({
+                        title: 'Hapus Container?',
+                        message: `Container "${cname}" akan dihentikan dan dihapus permanen (docker rm -f).`,
+                        confirmText: 'Hapus Container',
+                        danger: true,
+                    });
+                    if (!ok) return;
                 }
                 btn.disabled = true;
                 try {
-                    await ContainersService.action(btn.dataset.sid, btn.dataset.cid, btn.dataset.act, btn.dataset.rt);
+                    const res = await ContainersService.action(btn.dataset.sid, btn.dataset.cid, act, btn.dataset.rt);
+                    if (res && res.ok === false) {
+                        toastError(res.message || `Gagal ${act} container ${cname}`);
+                    } else {
+                        const verb = act === 'remove' ? 'berhasil dihapus' : (act === 'start' ? 'berhasil dijalankan' : (act === 'stop' ? 'berhasil dihentikan' : 'berhasil di-restart'));
+                        toastSuccess(`Container "${cname}" ${verb}.`);
+                    }
                 } finally {
                     await refresh();
                 }
@@ -208,6 +242,8 @@ export function renderContainersPage(root) {
                 sel.disabled = true;
                 try {
                     await ContainersService.setRole(sel.dataset.cname, sel.value);
+                    const lbl = sel.value === 'auto' ? 'Auto Detect' : sel.value.toUpperCase();
+                    toastSuccess(`Layer "${sel.dataset.cname}" berhasil diubah ke ${lbl}.`, 'Layer Diperbarui');
                     await refresh();
                 } catch {
                     sel.disabled = false;
@@ -302,8 +338,9 @@ export function renderContainersPage(root) {
         const groups = new Map();
         for (const c of filtered) {
             const proj = c.project || (c.name.includes('-') ? c.name.split('-')[0] : 'standalone');
-            if (!groups.has(proj)) groups.set(proj, []);
-            groups.get(proj).push(c);
+            const key = `${c.server_id || 1}::${proj}`;
+            if (!groups.has(key)) groups.set(key, { proj, serverName: c.server_name || `Host #${c.server_id || 1}`, items: [] });
+            groups.get(key).items.push(c);
         }
 
         const colHeader = `
@@ -315,10 +352,11 @@ export function renderContainersPage(root) {
             <div class="col-span-2 text-right">Aksi</div>
         </div>`;
 
-        const rowsHtml = Array.from(groups.entries()).map(([proj, rawItems]) => {
-            const items = sortContainersByTier(rawItems);
+        const rowsHtml = Array.from(groups.entries()).map(([projKey, grp]) => {
+            const proj = grp.proj;
+            const items = sortContainersByTier(grp.items);
             const running = items.filter((i) => i.state === 'running').length;
-            const isExpanded = expandedProjects.has(proj) ? expandedProjects.get(proj) : true;
+            const isExpanded = expandedProjects.has(projKey) ? expandedProjects.get(projKey) : true;
             const allActive = running === items.length && items.length > 0;
 
             const webApp = items.find((i) => i.role === 'frontend' && extractHostPortUrl(i.ports, i.role))
@@ -340,14 +378,14 @@ export function renderContainersPage(root) {
                 <!-- Project Row -->
                 <div class="grid grid-cols-1 gap-3 px-3.5 py-3.5 md:grid-cols-12 md:items-center">
                     <div class="md:col-span-3 flex items-center gap-3">
-                        <button type="button" data-proj="${escapeHtml(proj)}" class="c-proj-toggle flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-[#131f38] hover:text-white" title="Expand / Collapse Detail Container">
+                        <button type="button" data-proj="${escapeHtml(projKey)}" class="c-proj-toggle flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-[#131f38] hover:text-white" title="Expand / Collapse Detail Container">
                             <svg class="h-4 w-4 transition-transform ${isExpanded ? '' : 'rotate-180'}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                                 <path stroke-linecap="round" stroke-linejoin="round" d="M5 15l7-7 7 7" />
                             </svg>
                         </button>
                         <div>
                             <div class="text-sm font-semibold text-white">${escapeHtml(proj)}</div>
-                            <div class="text-[11px] text-slate-500">${items.length} container</div>
+                            <div class="text-[11px] text-slate-500">${items.length} container · <span class="text-cyan-400/90">${escapeHtml(grp.serverName)}</span></div>
                         </div>
                     </div>
 
@@ -372,18 +410,18 @@ export function renderContainersPage(root) {
                     </div>
 
                     <div class="md:col-span-2 relative flex items-center justify-end gap-2">
-                        <button type="button" data-proj="${escapeHtml(proj)}" class="c-proj-toggle rounded-lg border border-[#22314f] bg-[#0c1426] px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-indigo-500/50 hover:text-white">
+                        <button type="button" data-proj="${escapeHtml(projKey)}" class="c-proj-toggle rounded-lg border border-[#22314f] bg-[#0c1426] px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-indigo-500/50 hover:text-white">
                             ${isExpanded ? 'Tutup' : 'Kelola'}
                         </button>
                         ${isOperatorOrAbove() ? `
-                            <button type="button" data-proj="${escapeHtml(proj)}" class="c-menu-btn flex h-8 w-8 items-center justify-center rounded-lg border border-[#22314f] bg-[#0c1426] text-slate-300 hover:border-slate-500 hover:text-white" title="Opsi Project">⋮</button>
-                            ${openMenuProject === proj ? `
+                            <button type="button" data-proj="${escapeHtml(projKey)}" class="c-menu-btn flex h-8 w-8 items-center justify-center rounded-lg border border-[#22314f] bg-[#0c1426] text-slate-300 hover:border-slate-500 hover:text-white" title="Opsi Project">⋮</button>
+                            ${openMenuProject === projKey ? `
                                 <div class="absolute right-0 top-10 z-20 w-44 rounded-lg border border-[#22314f] bg-[#0c1426] p-1 font-mono text-[11px] shadow-xl">
-                                    <button type="button" data-proj="${escapeHtml(proj)}" data-act="start" class="c-proj-act w-full rounded px-2.5 py-1.5 text-left text-emerald-300 hover:bg-[#16233d]">▶ Start All</button>
-                                    <button type="button" data-proj="${escapeHtml(proj)}" data-act="restart" class="c-proj-act w-full rounded px-2.5 py-1.5 text-left text-amber-300 hover:bg-[#16233d]">↻ Restart All</button>
-                                    <button type="button" data-proj="${escapeHtml(proj)}" data-act="stop" class="c-proj-act w-full rounded px-2.5 py-1.5 text-left text-rose-300 hover:bg-[#16233d]">■ Stop All</button>
+                                    <button type="button" data-proj="${escapeHtml(projKey)}" data-act="start" class="c-proj-act w-full rounded px-2.5 py-1.5 text-left text-emerald-300 hover:bg-[#16233d]">▶ Start All</button>
+                                    <button type="button" data-proj="${escapeHtml(projKey)}" data-act="restart" class="c-proj-act w-full rounded px-2.5 py-1.5 text-left text-amber-300 hover:bg-[#16233d]">↻ Restart All</button>
+                                    <button type="button" data-proj="${escapeHtml(projKey)}" data-act="stop" class="c-proj-act w-full rounded px-2.5 py-1.5 text-left text-rose-300 hover:bg-[#16233d]">■ Stop All</button>
                                     <div class="my-1 border-t border-[#1b2944]"></div>
-                                    <button type="button" data-proj="${escapeHtml(proj)}" data-act="remove" class="c-proj-act w-full rounded px-2.5 py-1.5 text-left text-rose-400 hover:bg-rose-500/15">🗑 Hapus Project</button>
+                                    <button type="button" data-proj="${escapeHtml(projKey)}" data-act="remove" class="c-proj-act w-full rounded px-2.5 py-1.5 text-left text-rose-400 hover:bg-rose-500/15">🗑 Hapus Project</button>
                                 </div>
                             ` : ''}
                         ` : ''}
@@ -458,24 +496,40 @@ export function renderContainersPage(root) {
         if (!payload) return;
         const q = (root.querySelector('#c-search').value || '').trim().toLowerCase();
         const list = payload.containers || [];
-        const byRole = payload.summary?.by_role || {
-            frontend: list.filter((c) => c.role === 'frontend').length,
-            backend: list.filter((c) => c.role === 'backend').length,
-            worker: list.filter((c) => c.role === 'worker').length,
-            database: list.filter((c) => c.role === 'database').length,
-        };
-        const projectCount = new Set(list.map((c) => c.project || 'standalone')).size;
+        const srvSelect = root.querySelector('#c-srv-filter');
+        if (srvSelect) {
+            const seenSrvs = new Map();
+            for (const c of list) {
+                const sid = String(c.server_id || 1);
+                if (!seenSrvs.has(sid)) seenSrvs.set(sid, c.server_name || `Host #${sid}`);
+            }
+            const opts = ['<option value="all">Semua Server (' + seenSrvs.size + ')</option>'];
+            for (const [sid, sname] of seenSrvs.entries()) {
+                opts.push(`<option value="${escapeHtml(sid)}" ${serverFilter === sid ? 'selected' : ''}>${escapeHtml(sname)}</option>`);
+            }
+            srvSelect.innerHTML = opts.join('');
+        }
 
-        root.querySelector('#c-subtitle').textContent = `${projectCount} project docker · ${payload.summary.running}/${payload.summary.total} container running · ${byRole.frontend || 0} frontend · ${(byRole.backend || 0) + (byRole.worker || 0)} backend/worker · ${byRole.database || 0} database`;
-        root.querySelector('#rcnt-all').textContent = list.length;
+        const serverScoped = serverFilter === 'all' ? list : list.filter((c) => String(c.server_id || 1) === serverFilter);
+        const byRole = {
+            frontend: serverScoped.filter((c) => c.role === 'frontend').length,
+            backend: serverScoped.filter((c) => c.role === 'backend').length,
+            worker: serverScoped.filter((c) => c.role === 'worker').length,
+            database: serverScoped.filter((c) => c.role === 'database').length,
+        };
+        const projectCount = new Set(serverScoped.map((c) => `${c.server_id || 1}::${c.project || 'standalone'}`)).size;
+        const runningCount = serverScoped.filter((c) => c.state === 'running').length;
+
+        root.querySelector('#c-subtitle').textContent = `${projectCount} project docker · ${runningCount}/${serverScoped.length} container running · ${byRole.frontend || 0} frontend · ${(byRole.backend || 0) + (byRole.worker || 0)} backend/worker · ${byRole.database || 0} database`;
+        root.querySelector('#rcnt-all').textContent = serverScoped.length;
         root.querySelector('#rcnt-frontend').textContent = byRole.frontend || 0;
         root.querySelector('#rcnt-backend').textContent = byRole.backend || 0;
         root.querySelector('#rcnt-worker').textContent = byRole.worker || 0;
         root.querySelector('#rcnt-database').textContent = byRole.database || 0;
 
-        const filtered = list.filter((c) => {
+        const filtered = serverScoped.filter((c) => {
             if (roleFilter !== 'all' && (c.role || 'backend') !== roleFilter) return false;
-            if (q && !`${c.name} ${c.image} ${c.project || ''} ${c.role || ''} ${c.compose_service || ''} ${(c.ports || []).join(' ')}`.toLowerCase().includes(q)) {
+            if (q && !`${c.name} ${c.server_name || ''} ${c.image} ${c.project || ''} ${c.role || ''} ${c.compose_service || ''} ${(c.ports || []).join(' ')}`.toLowerCase().includes(q)) {
                 return false;
             }
             return true;
@@ -536,6 +590,10 @@ export function renderContainersPage(root) {
     };
     document.addEventListener('click', onDocClick);
 
+    root.querySelector('#c-srv-filter')?.addEventListener('change', (e) => {
+        serverFilter = e.target.value;
+        draw();
+    });
     root.querySelector('#c-search').addEventListener('input', draw);
     root.querySelector('#c-refresh-btn').addEventListener('click', refresh);
     root.querySelector('#c-close-banner').addEventListener('click', () => {
@@ -544,14 +602,19 @@ export function renderContainersPage(root) {
     });
 
     let lastWsRefresh = 0;
-    ws = WsService.connectTelemetry((ev) => {
-        if (ev?.type === 'telemetry') {
-            const now = Date.now();
-            if (now - lastWsRefresh > 2000) {
-                lastWsRefresh = now;
+    ws = WsService.connectTelemetry((evt) => {
+        try {
+            const msg = JSON.parse(evt.data);
+            if (msg?.type === 'telemetry') {
+                const now = Date.now();
+                if (now - lastWsRefresh > 2000) {
+                    lastWsRefresh = now;
+                    refresh();
+                }
+            } else if (msg?.type === 'container_event') {
                 refresh();
             }
-        }
+        } catch {}
     });
 
     refresh();

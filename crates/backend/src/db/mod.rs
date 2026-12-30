@@ -2,7 +2,10 @@ pub mod models;
 pub use models::*;
 
 use chrono::Utc;
-use pulsenode_shared::{TelemetryPayload, TroubleshootingCheck};
+use pulsenode_shared::{
+    canonical_container_key, filter_and_dedup_disks, is_ephemeral_compose_temp_name,
+    summarize_disks, TelemetryPayload, TroubleshootingCheck,
+};
 use sqlx::{
     mysql::MySqlPoolOptions, postgres::PgPoolOptions, sqlite::SqlitePoolOptions, MySqlPool, PgPool,
     Row, SqlitePool,
@@ -142,7 +145,7 @@ impl DbPool {
                     name TEXT NOT NULL,
                     email TEXT NOT NULL UNIQUE,
                     password TEXT NOT NULL,
-                    role TEXT NOT NULL DEFAULT 'viewer',
+                    role TEXT NOT NULL DEFAULT 'operator',
                     is_active BIGINT NOT NULL DEFAULT 1,
                     created_at TEXT,
                     updated_at TEXT
@@ -167,9 +170,21 @@ impl DbPool {
                     uptime_seconds BIGINT,
                     last_seen_at TEXT,
                     latest_metrics TEXT,
+                    provider TEXT NOT NULL DEFAULT 'local',
+                    connection_mode TEXT NOT NULL DEFAULT 'agent',
+                    ssh_host TEXT,
+                    ssh_port BIGINT NOT NULL DEFAULT 22,
+                    ssh_user TEXT,
+                    ssh_password TEXT,
                     created_at TEXT,
                     updated_at TEXT
                 )",
+                "ALTER TABLE servers ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'local'",
+                "ALTER TABLE servers ADD COLUMN IF NOT EXISTS connection_mode TEXT NOT NULL DEFAULT 'agent'",
+                "ALTER TABLE servers ADD COLUMN IF NOT EXISTS ssh_host TEXT",
+                "ALTER TABLE servers ADD COLUMN IF NOT EXISTS ssh_port BIGINT NOT NULL DEFAULT 22",
+                "ALTER TABLE servers ADD COLUMN IF NOT EXISTS ssh_user TEXT",
+                "ALTER TABLE servers ADD COLUMN IF NOT EXISTS ssh_password TEXT",
                 "CREATE TABLE IF NOT EXISTS metric_snapshots (
                     id BIGSERIAL PRIMARY KEY,
                     server_id BIGINT NOT NULL,
@@ -260,7 +275,7 @@ impl DbPool {
                     name TEXT NOT NULL,
                     email TEXT NOT NULL UNIQUE,
                     password TEXT NOT NULL,
-                    role TEXT NOT NULL DEFAULT 'viewer',
+                    role TEXT NOT NULL DEFAULT 'operator',
                     is_active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT,
                     updated_at TEXT
@@ -285,6 +300,12 @@ impl DbPool {
                     uptime_seconds INTEGER,
                     last_seen_at TEXT,
                     latest_metrics TEXT,
+                    provider TEXT NOT NULL DEFAULT 'local',
+                    connection_mode TEXT NOT NULL DEFAULT 'agent',
+                    ssh_host TEXT,
+                    ssh_port INTEGER NOT NULL DEFAULT 22,
+                    ssh_user TEXT,
+                    ssh_password TEXT,
                     created_at TEXT,
                     updated_at TEXT
                 )",
@@ -368,6 +389,16 @@ impl DbPool {
             for s in sqlite_stmts {
                 sqlx::query(s).execute(p).await?;
             }
+            for col in [
+                "ALTER TABLE servers ADD COLUMN provider TEXT NOT NULL DEFAULT 'local'",
+                "ALTER TABLE servers ADD COLUMN connection_mode TEXT NOT NULL DEFAULT 'agent'",
+                "ALTER TABLE servers ADD COLUMN ssh_host TEXT",
+                "ALTER TABLE servers ADD COLUMN ssh_port INTEGER NOT NULL DEFAULT 22",
+                "ALTER TABLE servers ADD COLUMN ssh_user TEXT",
+                "ALTER TABLE servers ADD COLUMN ssh_password TEXT",
+            ] {
+                let _ = sqlx::query(col).execute(p).await;
+            }
         }
         Ok(())
     }
@@ -403,12 +434,16 @@ impl DbPool {
             );
         }
 
+        let skip_local_seed = std::env::var("PULSENODE_SKIP_LOCAL_SEED")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
         let srv_count: i64 = match self {
             Self::Postgres(p) => sqlx::query_scalar("SELECT COUNT(*) FROM servers").fetch_one(p).await?,
             Self::Sqlite(p) => sqlx::query_scalar("SELECT COUNT(*) FROM servers").fetch_one(p).await?,
             Self::MySql(p) => sqlx::query_scalar("SELECT COUNT(*) FROM servers").fetch_one(p).await?,
         };
-        if srv_count == 0 {
+        if srv_count == 0 && !skip_local_seed {
             let now = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
             let tok_hash = crate::auth::sha256_hex("ms_dev_local_agent_token_0123456789abcdef");
             exec_sql!(
@@ -491,10 +526,17 @@ impl DbPool {
         Ok(())
     }
 
+    pub async fn delete_user(&self, user_id: i64) -> Result<(), sqlx::Error> {
+        exec_sql!(self, "DELETE FROM users WHERE id = ?", user_id);
+        Ok(())
+    }
+
     pub async fn find_server_by_token_hash(&self, token_hash: &str) -> Result<Option<ServerRecord>, sqlx::Error> {
         let sql = "SELECT id, name, hostname, ip_address, os_name, os_version, arch, cpu_cores, total_memory_bytes, \
                    token_prefix, status, cpu_warning_threshold, memory_warning_threshold, disk_warning_threshold, \
-                   uptime_seconds, CAST(last_seen_at AS TEXT) AS last_seen_str, latest_metrics \
+                   uptime_seconds, CAST(last_seen_at AS TEXT) AS last_seen_str, latest_metrics, \
+                   COALESCE(provider, 'local') AS provider, COALESCE(connection_mode, 'agent') AS connection_mode, \
+                   ssh_host, COALESCE(ssh_port, 22) AS ssh_port, ssh_user, ssh_password \
                    FROM servers WHERE api_token_hash = ? LIMIT 1";
         let out = map_opt!(self, sql, [token_hash], |row| {
             let latest_raw: Option<String> = row.try_get("latest_metrics").ok();
@@ -519,6 +561,12 @@ impl DbPool {
                 uptime_seconds: row.try_get("uptime_seconds").ok(),
                 last_seen_at: row.try_get("last_seen_str").ok(),
                 latest_metrics,
+                provider: row.try_get("provider").unwrap_or_else(|_| "local".into()),
+                connection_mode: row.try_get("connection_mode").unwrap_or_else(|_| "agent".into()),
+                ssh_host: row.try_get("ssh_host").ok(),
+                ssh_port: row.try_get("ssh_port").unwrap_or(22),
+                ssh_user: row.try_get("ssh_user").ok(),
+                ssh_password: row.try_get("ssh_password").ok(),
             }
         });
         Ok(out)
@@ -527,7 +575,9 @@ impl DbPool {
     pub async fn find_server_by_id(&self, server_id: i64) -> Result<Option<ServerRecord>, sqlx::Error> {
         let sql = "SELECT id, name, hostname, ip_address, os_name, os_version, arch, cpu_cores, total_memory_bytes, \
                    token_prefix, status, cpu_warning_threshold, memory_warning_threshold, disk_warning_threshold, \
-                   uptime_seconds, CAST(last_seen_at AS TEXT) AS last_seen_str, latest_metrics \
+                   uptime_seconds, CAST(last_seen_at AS TEXT) AS last_seen_str, latest_metrics, \
+                   COALESCE(provider, 'local') AS provider, COALESCE(connection_mode, 'agent') AS connection_mode, \
+                   ssh_host, COALESCE(ssh_port, 22) AS ssh_port, ssh_user, ssh_password \
                    FROM servers WHERE id = ? LIMIT 1";
         let out = map_opt!(self, sql, [server_id], |row| {
             let latest_raw: Option<String> = row.try_get("latest_metrics").ok();
@@ -552,6 +602,12 @@ impl DbPool {
                 uptime_seconds: row.try_get("uptime_seconds").ok(),
                 last_seen_at: row.try_get("last_seen_str").ok(),
                 latest_metrics,
+                provider: row.try_get("provider").unwrap_or_else(|_| "local".into()),
+                connection_mode: row.try_get("connection_mode").unwrap_or_else(|_| "agent".into()),
+                ssh_host: row.try_get("ssh_host").ok(),
+                ssh_port: row.try_get("ssh_port").unwrap_or(22),
+                ssh_user: row.try_get("ssh_user").ok(),
+                ssh_password: row.try_get("ssh_password").ok(),
             }
         });
         Ok(out)
@@ -560,7 +616,9 @@ impl DbPool {
     pub async fn list_servers(&self) -> Result<Vec<ServerRecord>, sqlx::Error> {
         let sql = "SELECT id, name, hostname, ip_address, os_name, os_version, arch, cpu_cores, total_memory_bytes, \
                    token_prefix, status, cpu_warning_threshold, memory_warning_threshold, disk_warning_threshold, \
-                   uptime_seconds, CAST(last_seen_at AS TEXT) AS last_seen_str, latest_metrics \
+                   uptime_seconds, CAST(last_seen_at AS TEXT) AS last_seen_str, latest_metrics, \
+                   COALESCE(provider, 'local') AS provider, COALESCE(connection_mode, 'agent') AS connection_mode, \
+                   ssh_host, COALESCE(ssh_port, 22) AS ssh_port, ssh_user, ssh_password \
                    FROM servers ORDER BY id ASC";
         let out = map_rows!(self, sql, [], |row| {
             let latest_raw: Option<String> = row.try_get("latest_metrics").ok();
@@ -585,6 +643,12 @@ impl DbPool {
                 uptime_seconds: row.try_get("uptime_seconds").ok(),
                 last_seen_at: row.try_get("last_seen_str").ok(),
                 latest_metrics,
+                provider: row.try_get("provider").unwrap_or_else(|_| "local".into()),
+                connection_mode: row.try_get("connection_mode").unwrap_or_else(|_| "agent".into()),
+                ssh_host: row.try_get("ssh_host").ok(),
+                ssh_port: row.try_get("ssh_port").unwrap_or(22),
+                ssh_user: row.try_get("ssh_user").ok(),
+                ssh_password: row.try_get("ssh_password").ok(),
             }
         });
         Ok(out)
@@ -598,17 +662,30 @@ impl DbPool {
         cpu_t: f64,
         mem_t: f64,
         disk_t: f64,
+        provider: &str,
+        connection_mode: &str,
+        ssh_host: Option<&str>,
+        ssh_port: i64,
+        ssh_user: Option<&str>,
+        ssh_password_enc: Option<&str>,
     ) -> Result<i64, sqlx::Error> {
         let now = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let id = insert_id_sql!(
             self,
-            "INSERT INTO servers (name, api_token_hash, token_prefix, status, cpu_warning_threshold, memory_warning_threshold, disk_warning_threshold, created_at, updated_at) VALUES (?, ?, ?, 'offline', ?, ?, ?, ?, ?)",
+            "INSERT INTO servers (name, ip_address, api_token_hash, token_prefix, status, cpu_warning_threshold, memory_warning_threshold, disk_warning_threshold, provider, connection_mode, ssh_host, ssh_port, ssh_user, ssh_password, created_at, updated_at) VALUES (?, ?, ?, ?, 'offline', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             name,
+            ssh_host,
             token_hash,
             token_prefix,
             cpu_t,
             mem_t,
             disk_t,
+            provider,
+            connection_mode,
+            ssh_host,
+            ssh_port,
+            ssh_user,
+            ssh_password_enc,
             &now,
             &now
         );
@@ -684,8 +761,9 @@ impl DbPool {
 
     pub async fn record_telemetry(&self, server: &ServerRecord, payload: &TelemetryPayload, source_ip: Option<&str>) -> Result<(String, Vec<TriggeredAlert>), sqlx::Error> {
         let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let disk_percent = payload.disks.iter().map(|d| d.usage_percent).fold(0.0_f64, f64::max);
-        let disks_json = serde_json::to_string(&payload.disks).unwrap_or_else(|_| "[]".into());
+        let filtered_disks = filter_and_dedup_disks(&payload.disks);
+        let (disk_percent, _, _) = summarize_disks(&filtered_disks);
+        let disks_json = serde_json::to_string(&filtered_disks).unwrap_or_else(|_| "[]".into());
         let procs_json = serde_json::to_string(&payload.top_processes).unwrap_or_else(|_| "[]".into());
 
         let latest_json = serde_json::json!({
@@ -700,7 +778,7 @@ impl DbPool {
             "net_tx_bps": payload.network.tx_bytes_per_sec,
             "load_avg": payload.cpu.load_avg,
             "per_core": payload.cpu.per_core,
-            "disks": payload.disks,
+            "disks": filtered_disks,
             "top_processes": payload.top_processes,
             "services": payload.services,
             "containers": payload.containers,
@@ -770,30 +848,42 @@ impl DbPool {
         }
 
         // Check container health & stopped/exited/disappeared states
-        let mut seen_container_metrics = std::collections::HashSet::new();
+        let mut seen_container_keys = std::collections::HashSet::new();
+        let mut running_container_keys = std::collections::HashSet::new();
+        let mut problem_container_keys = std::collections::HashSet::new();
         for c in &payload.containers {
-            let metric_type = format!("container:{}", c.name);
-            seen_container_metrics.insert(metric_type.clone());
+            // Skip ephemeral Compose `<12hex>_*` staging containers while still in `created` state
+            if c.state.eq_ignore_ascii_case("created") && is_ephemeral_compose_temp_name(&c.name) {
+                continue;
+            }
+            let canon_name = canonical_container_key(&c.name);
+            let metric_type = format!("container:{canon_name}");
+            seen_container_keys.insert(canon_name.clone());
             let role = crate::services::fleet_logic::classify_container_role(
-                &c.name,
+                &canon_name,
                 &c.image,
                 c.compose_service.as_deref(),
                 &c.ports,
             );
             let project = crate::services::fleet_logic::infer_project_name(
-                &c.name,
+                &canon_name,
                 c.project.as_deref(),
             );
             let is_running = c.state.eq_ignore_ascii_case("running");
             let is_unhealthy = c.status.to_ascii_lowercase().contains("unhealthy");
             let is_problem = !is_running || is_unhealthy;
+            if is_problem {
+                problem_container_keys.insert(canon_name.clone());
+            } else {
+                running_container_keys.insert(canon_name.clone());
+            }
             let msg = if is_problem {
                 format!(
-                    "Container {} [{role} · {project}] bermasalah: state={} ({})",
-                    c.name, c.state, c.status
+                    "Container {canon_name} [{role} · {project}] bermasalah: state={} ({})",
+                    c.state, c.status
                 )
             } else {
-                format!("Container {} [{role} · {project}] kembali RUNNING", c.name)
+                format!("Container {canon_name} [{role} · {project}] kembali RUNNING")
             };
             if self
                 .upsert_or_resolve_alert(
@@ -821,9 +911,11 @@ impl DbPool {
                 if prev_name.is_empty() || !prev_state.eq_ignore_ascii_case("running") {
                     continue;
                 }
-                let metric_type = format!("container:{prev_name}");
-                if !seen_container_metrics.contains(&metric_type) {
-                    let msg = format!("Container {prev_name} menghilang / berhenti berjalan");
+                let canon_prev = canonical_container_key(prev_name);
+                if !seen_container_keys.contains(&canon_prev) {
+                    let metric_type = format!("container:{canon_prev}");
+                    problem_container_keys.insert(canon_prev.clone());
+                    let msg = format!("Container {canon_prev} menghilang / berhenti berjalan");
                     if self
                         .upsert_or_resolve_alert(
                             server.id,
@@ -842,6 +934,39 @@ impl DbPool {
                     }
                 }
             }
+        }
+
+        // Auto-resolve stale Compose recreate alerts (`<12hex>_*` or comma aliases) and canonical matches
+        let active_container_rows: Vec<(i64, String)> = map_rows!(
+            self,
+            "SELECT id, metric_type FROM alerts WHERE server_id = ? AND resolved_at IS NULL AND metric_type LIKE 'container:%'",
+            [server.id],
+            |r| (r.get("id"), r.get("metric_type"))
+        );
+        for (aid, mtype) in active_container_rows {
+            let raw_key = mtype.strip_prefix("container:").unwrap_or("");
+            let canon = canonical_container_key(raw_key);
+            let is_stale_compose = raw_key.contains(',') || is_ephemeral_compose_temp_name(raw_key);
+            if running_container_keys.contains(&canon)
+                || (is_stale_compose && !problem_container_keys.contains(&canon))
+            {
+                exec_sql!(
+                    self,
+                    "UPDATE alerts SET resolved_at = ?, updated_at = ? WHERE id = ?",
+                    &now_str,
+                    &now_str,
+                    aid
+                );
+            }
+        }
+
+        let remaining_active: i64 = match self {
+            Self::Postgres(p) => sqlx::query_scalar(&pg_sql("SELECT COUNT(*) FROM alerts WHERE server_id = ? AND resolved_at IS NULL")).bind(server.id).fetch_one(p).await.unwrap_or(0),
+            Self::Sqlite(p) => sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE server_id = ? AND resolved_at IS NULL").bind(server.id).fetch_one(p).await.unwrap_or(0),
+            Self::MySql(p) => sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE server_id = ? AND resolved_at IS NULL").bind(server.id).fetch_one(p).await.unwrap_or(0),
+        };
+        if remaining_active > 0 {
+            any_active = true;
         }
 
         let status = if any_active { "warning" } else { "online" };

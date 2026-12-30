@@ -4,7 +4,6 @@ use pulsenode_shared::{
     CpuMetrics, DiskMetrics, GpuMetrics, LoadAverageMetrics, MemoryMetrics, NetworkMetrics,
     ProcessMetrics, ServiceStatus, TelemetryPayload,
 };
-use std::collections::HashSet;
 use std::time::Instant;
 use sysinfo::{Disks, Networks, ProcessesToUpdate, System};
 use tokio::process::Command;
@@ -97,8 +96,7 @@ impl SystemCollector {
     }
 
     fn collect_disks(&self) -> Vec<DiskMetrics> {
-        let mut seen_mounts = HashSet::new();
-        let mut result = Vec::new();
+        let mut raw = Vec::new();
 
         for disk in self.disks.list() {
             let total = disk.total_space();
@@ -106,14 +104,11 @@ impl SystemCollector {
                 continue;
             }
             let mount = disk.mount_point().to_string_lossy().to_string();
-            if !seen_mounts.insert(mount.clone()) {
-                continue;
-            }
             let available = disk.available_space();
             let used = total.saturating_sub(available);
             let usage_percent = ((used as f64 / total as f64) * 10000.0).round() / 100.0;
 
-            result.push(DiskMetrics {
+            raw.push(DiskMetrics {
                 name: disk.name().to_string_lossy().to_string(),
                 mount_point: mount,
                 file_system: disk.file_system().to_string_lossy().to_string(),
@@ -124,7 +119,7 @@ impl SystemCollector {
             });
         }
 
-        result
+        pulsenode_shared::filter_and_dedup_disks(&raw)
     }
 
     fn collect_network(&mut self) -> NetworkMetrics {

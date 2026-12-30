@@ -9,15 +9,16 @@ export function renderTerminalPage(root, initialHostId) {
     let ws = null;
     let term = null;
     let fitAddon = null;
+    let serverList = [];
 
     const presets = [
-        { label: 'uptime', cmd: 'uptime\n' },
-        { label: 'df -h', cmd: 'df -h\n' },
-        { label: 'free -m', cmd: 'free -m\n' },
-        { label: 'top cpu', cmd: 'ps aux --sort=-%cpu | head -n 12\n' },
-        { label: 'docker ps', cmd: 'docker ps -a\n' },
-        { label: 'ports (ss)', cmd: 'ss -tulpn | head -n 20\n' },
-        { label: 'clear', cmd: 'clear\n' },
+        { label: 'uptime', cmd: 'uptime\r' },
+        { label: 'df -h', cmd: 'df -h\r' },
+        { label: 'free -m', cmd: 'free -m\r' },
+        { label: 'top cpu', cmd: 'ps aux --sort=-%cpu | head -n 12\r' },
+        { label: 'docker ps', cmd: 'docker ps -a\r' },
+        { label: 'ports (ss)', cmd: 'ss -tulpn | head -n 20\r' },
+        { label: 'clear', cmd: 'clear\r' },
     ];
 
     root.innerHTML = `
@@ -74,11 +75,23 @@ export function renderTerminalPage(root, initialHostId) {
             : 'inline-flex items-center gap-1.5 rounded-full border border-[#1a253c] bg-[#0a101d] px-2.5 py-1 font-mono text-[11px] text-slate-400';
     }
 
+    function formatSshTarget(srv) {
+        if (!srv) return 'terminal';
+        if (srv.ssh_host) {
+            const portPart = srv.ssh_port && Number(srv.ssh_port) !== 22 ? ` -p ${srv.ssh_port}` : '';
+            return `ssh${portPart} ${srv.ssh_user || 'root'}@${srv.ssh_host}`;
+        }
+        return `${srv.hostname || srv.name} (${srv.connection_mode || 'local'})`;
+    }
+
     function connect(hostId) {
         if (!hostId) return;
         if (ws) ws.close();
         const container = root.querySelector('#t-xterm');
         container.innerHTML = '';
+
+        const srv = serverList.find((s) => String(s.id) === String(hostId));
+        const sshTarget = formatSshTarget(srv);
 
         term = new Terminal({ cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono, ui-monospace, monospace', theme: { background: '#020617', foreground: '#e2e8f0', cursor: '#22d3ee' } });
         fitAddon = new FitAddon();
@@ -86,19 +99,28 @@ export function renderTerminalPage(root, initialHostId) {
         term.open(container);
         fitAddon.fit();
 
-        root.querySelector('#t-title').textContent = `rust-axum://ws/terminal/${hostId}`;
-        setStatus(false, 'connecting...');
+        root.querySelector('#t-title').textContent = sshTarget;
+        setStatus(false, srv?.ssh_host ? `connecting ${srv.ssh_host}...` : 'connecting...');
 
         ws = WsService.connectTerminal(hostId, {
-            onOpen: () => { fitAddon.fit(); setStatus(true, 'connected'); term.focus(); },
+            cols: term.cols || 120,
+            rows: term.rows || 32,
+            onOpen: () => { fitAddon.fit(); setStatus(true, srv?.ssh_host ? `${srv.ssh_user || 'root'}@${srv.ssh_host}` : 'connected'); term.focus(); },
             onData: (data) => term.write(data),
-            onClose: () => { setStatus(false, 'disconnected'); term.writeln('\r\n\x1b[33m[WebSocket terminal disconnected]\x1b[0m'); },
-            onError: () => { setStatus(false, 'error'); term.writeln('\r\n\x1b[31m[Unable to connect to Rust WebSocket terminal]\x1b[0m'); },
+            onClose: () => { setStatus(false, 'disconnected'); term.writeln('\r\n\x1b[33m[Session closed]\x1b[0m'); },
+            onError: () => { setStatus(false, 'error'); term.writeln('\r\n\x1b[31m[Unable to connect to terminal]\x1b[0m'); },
         });
         term.onData((data) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(data); });
     }
 
-    const onResize = () => fitAddon && fitAddon.fit();
+    const onResize = () => {
+        if (fitAddon && term) {
+            fitAddon.fit();
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(`\x00R:${term.cols}:${term.rows}\n`);
+            }
+        }
+    };
     window.addEventListener('resize', onResize);
 
     root.querySelectorAll('.t-preset').forEach((btn) => {
@@ -115,9 +137,13 @@ export function renderTerminalPage(root, initialHostId) {
             const ov = await FleetService.overview();
             const sel = root.querySelector('#t-host-select');
             const servers = ov.servers || [];
+            serverList = servers;
             if (!servers.length) { sel.innerHTML = '<option value="">No hosts registered</option>'; return; }
-            sel.innerHTML = servers.map((s) => `<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml(s.status)})</option>`).join('');
-            const target = initialHostId && servers.some((s) => String(s.id) === String(initialHostId)) ? initialHostId : servers[0].id;
+            sel.innerHTML = servers.map((s) => `<option value="${s.id}">${escapeHtml(formatSshTarget(s))} — ${escapeHtml(s.name)}</option>`).join('');
+            const lastDash = localStorage.getItem('pn_dash_srv');
+            const preferredSsh = servers.find((s) => s.connection_mode === 'ssh')?.id;
+            const candidate = initialHostId || lastDash || preferredSsh || servers[0].id;
+            const target = servers.some((s) => String(s.id) === String(candidate)) ? candidate : servers[0].id;
             sel.value = target;
             connect(target);
         } catch {}

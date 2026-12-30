@@ -1,5 +1,6 @@
 import { isAdmin, isOperatorOrAbove } from '../../core/api.js';
 import { escapeHtml, formatBytes, formatDuration } from '../../core/format.js';
+import { confirmAction, toastError, toastSuccess } from '../../core/notify.js';
 import { FleetService } from '../../services/fleet.service.js';
 import { ContainersService } from '../../services/containers.service.js';
 import { AutomationService } from '../../services/automation.service.js';
@@ -133,7 +134,9 @@ export function renderHostDetailPage(root, serverId, { navigate, newToken }) {
                 </td>
             </tr>`).join('') || '<tr><td colspan="4" class="px-4 py-8 text-center font-mono text-slate-500">No containers on this host.</td></tr>';
         body.querySelectorAll('.hc-act').forEach((b) => b.addEventListener('click', async () => {
-            await ContainersService.action(serverId, b.dataset.cid, b.dataset.a, b.dataset.rt);
+            const res = await ContainersService.action(serverId, b.dataset.cid, b.dataset.a, b.dataset.rt);
+            if (res && res.ok === false) toastError(res.message || 'Aksi container gagal');
+            else toastSuccess(`Container berhasil di-${b.dataset.a}.`);
             loadContainers();
         }));
     }
@@ -232,12 +235,20 @@ export function renderHostDetailPage(root, serverId, { navigate, newToken }) {
 
     root.querySelector('#hd-diag-btn')?.addEventListener('click', async () => {
         await AutomationService.runDiagnostics(serverId);
+        toastSuccess('Diagnostik server selesai dijalankan.');
         navigate('/diagnostics');
     });
 
     root.querySelector('#hd-del-btn')?.addEventListener('click', async () => {
-        if (!confirm('Delete this server?')) return;
+        const ok = await confirmAction({
+            title: 'Hapus Server Node?',
+            message: 'Server node beserta riwayat snapshot dan alert terkait akan dihapus permanen.',
+            confirmText: 'Hapus Server',
+            danger: true,
+        });
+        if (!ok) return;
         await FleetService.deleteServer(serverId);
+        toastSuccess('Server node berhasil dihapus.');
         navigate('/hosts');
     });
 

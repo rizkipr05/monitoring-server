@@ -1,3 +1,5 @@
+import { toastError } from './notify.js';
+
 const TOKEN_KEY = 'pulsenode_jwt';
 const USER_KEY = 'pulsenode_user';
 
@@ -70,7 +72,12 @@ export async function api(path, options = {}) {
     }
 
     if (!res.ok) {
-        throw new Error(data.error || data.message || `HTTP ${res.status}`);
+        const errMsg = data.error || data.message || `HTTP ${res.status}`;
+        const method = String(options.method || 'GET').toUpperCase();
+        if (method !== 'GET' && !options.silentError) {
+            toastError(errMsg);
+        }
+        throw new Error(errMsg);
     }
     return data;
 }

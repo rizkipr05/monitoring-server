@@ -250,39 +250,144 @@ pub async fn list_backups(
     Ok(Json(serde_json::json!({ "backups": backups })))
 }
 
-pub async fn create_backup(
+pub async fn list_db_containers(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
-    let claims = verify_user_token(&token, &state.jwt_secret)?;
-    require_operator(&claims)?;
+    verify_user_token(&token, &state.jwt_secret)?;
+    let containers = crate::services::db_inspector::list_database_containers(&state).await;
+    Ok(Json(serde_json::json!({ "containers": containers })))
+}
+
+pub async fn inspect_db_container_schema(
+    State(state): State<AppState>,
+    Path((server_id, container)): Path<(i64, String)>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
+    verify_user_token(&token, &state.jwt_secret)?;
+
+    match crate::services::db_inspector::inspect_container_schema(&state, server_id, &container).await {
+        Ok(data) => Ok(Json(data)),
+        Err(err) => Ok(Json(serde_json::json!({ "ok": false, "error": err }))),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CreateBackupReq {
+    pub server_id: Option<i64>,
+    pub container_name: Option<String>,
+    pub db_name: Option<String>,
+}
+
+pub async fn create_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<CreateBackupReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let token = extract_bearer(&headers, None).ok_or((StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Unauthorized"}))))?;
+    let claims = verify_user_token(&token, &state.jwt_secret).map_err(|s| (s, Json(serde_json::json!({"error": "Invalid token"}))))?;
+    require_operator(&claims).map_err(|s| (s, Json(serde_json::json!({"error": "Operator role required"}))))?;
 
     let dir = std::path::Path::new("database/backups");
-    std::fs::create_dir_all(dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    std::fs::create_dir_all(dir).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "Failed to create backup dir"}))))?;
+
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if let Some(cname) = req.container_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let sid = req.server_id.unwrap_or(1);
+        let (filename, bytes) = crate::services::db_inspector::dump_container_database(
+            &state,
+            sid,
+            cname,
+            req.db_name.as_deref(),
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))))?;
+
+        let dest = dir.join(&filename);
+        let size_bytes = bytes.len();
+        std::fs::write(&dest, &bytes).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "Failed to write backup file"}))))?;
+        state.db.add_audit_log(&claims.email, "backup.create", &filename).await;
+        return Ok(Json(serde_json::json!({ "ok": true, "name": filename, "size_bytes": size_bytes })));
+    }
+
     let db_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let filename = if db_url.starts_with("postgres") {
-        let name = format!("pulsenode-pg-{}.sql", Utc::now().format("%Y%m%d-%H%M%S"));
-        let dest = dir.join(&name);
-        let out = tokio::process::Command::new("pg_dump")
-            .arg(&db_url)
-            .output()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if !out.status.success() {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        std::fs::write(&dest, &out.stdout).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        name
+        let (fname, bytes) = if let Ok(pair) = crate::services::db_inspector::dump_container_database(&state, 1, "pulsenode-postgres", Some("pulsenode")).await {
+            pair
+        } else {
+            let name = format!("pulsenode-pg-{}.sql", Utc::now().format("%Y%m%d-%H%M%S"));
+            let out = tokio::process::Command::new("pg_dump")
+                .arg(&db_url)
+                .output()
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("pg_dump gagal: {e}")}))))?;
+            if !out.status.success() {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": String::from_utf8_lossy(&out.stderr).to_string()}))));
+            }
+            (name, out.stdout)
+        };
+        let dest = dir.join(&fname);
+        std::fs::write(&dest, &bytes).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "Write failed"}))))?;
+        fname
     } else {
         let name = format!("pulsenode-{}.sqlite", Utc::now().format("%Y%m%d-%H%M%S"));
         let dest = dir.join(&name);
-        std::fs::copy("database/database.sqlite", &dest).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        std::fs::copy("database/database.sqlite", &dest).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "Copy failed"}))))?;
         name
     };
 
     state.db.add_audit_log(&claims.email, "backup.create", &filename).await;
     Ok(Json(serde_json::json!({ "ok": true, "name": filename })))
+}
+
+pub async fn view_backup(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
+    verify_user_token(&token, &state.jwt_secret)?;
+    if name.contains('/') || name.contains("..") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let path = std::path::Path::new("database/backups").join(&name);
+    let raw = std::fs::read_to_string(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+    let total_lines = raw.lines().count();
+    let preview: String = raw.lines().take(350).collect::<Vec<_>>().join("\n");
+    let truncated = total_lines > 350 || preview.len() < raw.len();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "name": name,
+        "size_bytes": raw.len(),
+        "total_lines": total_lines,
+        "truncated": truncated,
+        "content": preview,
+    })))
+}
+
+pub async fn download_backup(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+    let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
+    verify_user_token(&token, &state.jwt_secret)?;
+    if name.contains('/') || name.contains("..") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let path = std::path::Path::new("database/backups").join(&name);
+    let bytes = std::fs::read(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/sql; charset=utf-8"),
+    );
+    if let Ok(val) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        resp_headers.insert(axum::http::header::CONTENT_DISPOSITION, val);
+    }
+    Ok((resp_headers, bytes))
 }
 
 pub async fn delete_backup(

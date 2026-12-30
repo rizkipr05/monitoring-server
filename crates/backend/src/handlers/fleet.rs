@@ -1,11 +1,13 @@
 use crate::auth::{extract_bearer, require_admin, sha256_hex, verify_user_token};
+use crate::db::ServerRecord;
 use crate::services::fleet_logic::{compute_effective_status, gather_fleet_containers};
+use crate::services::ssh_manager::{close_ssh_socket, encrypt_ssh_secret, test_ssh_connection};
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
-use pulsenode_shared::{TelemetryPayload, WsBroadcastEvent};
+use pulsenode_shared::{summarize_disks, DiskMetrics, TelemetryPayload, WsBroadcastEvent};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -15,35 +17,36 @@ pub struct CreateServerReq {
     pub cpu_warning_threshold: Option<f64>,
     pub memory_warning_threshold: Option<f64>,
     pub disk_warning_threshold: Option<f64>,
+    pub provider: Option<String>,
+    pub connection_mode: Option<String>,
+    pub ssh_host: Option<String>,
+    pub ssh_port: Option<i64>,
+    pub ssh_user: Option<String>,
+    pub ssh_password: Option<String>,
 }
 
-pub async fn ingest_telemetry(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(payload): Json<TelemetryPayload>,
-) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
-    let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
-    let hash = sha256_hex(&token);
+#[derive(Debug, Deserialize)]
+pub struct TestSshReq {
+    pub ssh_host: String,
+    pub ssh_port: Option<i64>,
+    pub ssh_user: String,
+    pub ssh_password: String,
+}
 
-    let server = state
-        .db
-        .find_server_by_token_hash(&hash)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+#[derive(Debug, Deserialize)]
+pub struct OverviewQuery {
+    pub server_id: Option<i64>,
+}
 
-    let (status, new_alerts) = state
-        .db
-        .record_telemetry(&server, &payload, None)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to store telemetry: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+pub async fn process_telemetry_ingest(
+    state: &AppState,
+    server: &ServerRecord,
+    payload: &TelemetryPayload,
+    source_ip: Option<&str>,
+) -> Result<String, sqlx::Error> {
+    let (status, new_alerts) = state.db.record_telemetry(server, payload, source_ip).await?;
 
-    let disk_percent = payload.disks.iter().map(|d| d.usage_percent).fold(0.0_f64, f64::max);
-    let disk_used_bytes: u64 = payload.disks.iter().map(|d| d.used_bytes).sum();
-    let disk_total_bytes: u64 = payload.disks.iter().map(|d| d.total_bytes).sum();
+    let (disk_percent, disk_used_bytes, disk_total_bytes) = summarize_disks(&payload.disks);
     let os_label = format!(
         "{} {}",
         payload.os_name.as_deref().unwrap_or(""),
@@ -116,6 +119,31 @@ pub async fn ingest_telemetry(
         }
     }
 
+    Ok(status)
+}
+
+pub async fn ingest_telemetry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<TelemetryPayload>,
+) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
+    let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
+    let hash = sha256_hex(&token);
+
+    let server = state
+        .db
+        .find_server_by_token_hash(&hash)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+
+    let status = process_telemetry_ingest(&state, &server, &payload, None)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to store telemetry: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -129,6 +157,7 @@ pub async fn ingest_telemetry(
 
 pub async fn overview(
     State(state): State<AppState>,
+    Query(query): Query<OverviewQuery>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
@@ -147,10 +176,16 @@ pub async fn overview(
             let mem = m.get("memory_percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let mem_used = m.get("memory_used_bytes").and_then(|v| v.as_i64()).unwrap_or(0);
             let mem_total = m.get("memory_total_bytes").and_then(|v| v.as_i64()).or(s.total_memory_bytes).unwrap_or(0);
-            let disk = m.get("disk_percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let disks = m.get("disks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let disk_used: i64 = disks.iter().filter_map(|d| d.get("used_bytes").and_then(|v| v.as_i64())).sum();
-            let disk_total: i64 = disks.iter().filter_map(|d| d.get("total_bytes").and_then(|v| v.as_i64())).sum();
+            let parsed_disks: Vec<DiskMetrics> = m
+                .get("disks")
+                .and_then(|v| serde_json::from_value::<Vec<DiskMetrics>>(v.clone()).ok())
+                .unwrap_or_default();
+            let (disk, disk_used, disk_total) = if !parsed_disks.is_empty() {
+                let (pct, u, t) = summarize_disks(&parsed_disks);
+                (pct, u as i64, t as i64)
+            } else {
+                (m.get("disk_percent").and_then(|v| v.as_f64()).unwrap_or(0.0), 0, 0)
+            };
             let rx = m.get("net_rx_bps").and_then(|v| v.as_i64()).unwrap_or(0);
             let tx = m.get("net_tx_bps").and_then(|v| v.as_i64()).unwrap_or(0);
             let load_one = m.get("load_avg").and_then(|l| l.get("one")).and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -163,6 +198,11 @@ pub async fn overview(
                 "name": s.name,
                 "hostname": s.hostname,
                 "ip_address": s.ip_address,
+                "provider": s.provider,
+                "connection_mode": s.connection_mode,
+                "ssh_host": s.ssh_host,
+                "ssh_port": s.ssh_port,
+                "ssh_user": s.ssh_user,
                 "os": if os.is_empty() { "Pending agent".to_string() } else { os },
                 "arch": s.arch,
                 "cpu_cores": s.cpu_cores,
@@ -216,7 +256,10 @@ pub async fn overview(
         }))
         .collect();
 
-    let primary_id = servers.first().map(|s| s.id).unwrap_or(1);
+    let primary_id = query
+        .server_id
+        .filter(|id| servers.iter().any(|s| s.id == *id))
+        .unwrap_or_else(|| servers.first().map(|s| s.id).unwrap_or(1));
     let history = state.db.list_server_snapshots(primary_id, 24).await.unwrap_or_default();
     let (_, _, fleet_containers) = gather_fleet_containers(&state).await;
 
@@ -311,6 +354,21 @@ pub async fn resources_view(
     })))
 }
 
+pub async fn test_ssh_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TestSshReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
+    let claims = verify_user_token(&token, &state.jwt_secret)?;
+    require_admin(&claims)?;
+
+    match test_ssh_connection(&req.ssh_host, req.ssh_port.unwrap_or(22), &req.ssh_user, &req.ssh_password).await {
+        Ok(info) => Ok(Json(info)),
+        Err(err) => Ok(Json(serde_json::json!({ "ok": false, "error": err }))),
+    }
+}
+
 pub async fn create_server(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -319,6 +377,31 @@ pub async fn create_server(
     let token = extract_bearer(&headers, None).ok_or(StatusCode::UNAUTHORIZED)?;
     let claims = verify_user_token(&token, &state.jwt_secret)?;
     require_admin(&claims)?;
+
+    let mode = req
+        .connection_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| *s == "ssh" || *s == "agent")
+        .unwrap_or("agent");
+    let provider = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if mode == "ssh" { "vps" } else { "local" });
+    let ssh_host = req.ssh_host.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let ssh_user = req.ssh_user.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let ssh_port = req.ssh_port.unwrap_or(22).clamp(1, 65535);
+    let ssh_pass_enc = req
+        .ssh_password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|pw| encrypt_ssh_secret(&state.jwt_secret, pw));
+
+    if mode == "ssh" && (ssh_host.is_none() || ssh_user.is_none()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     let plain = format!("ms_{}", Uuid::new_v4().simple());
     let hash = sha256_hex(&plain);
@@ -333,17 +416,37 @@ pub async fn create_server(
             req.cpu_warning_threshold.unwrap_or(80.0),
             req.memory_warning_threshold.unwrap_or(85.0),
             req.disk_warning_threshold.unwrap_or(90.0),
+            provider,
+            mode,
+            ssh_host,
+            ssh_port,
+            ssh_user,
+            ssh_pass_enc.as_deref(),
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    state.db.add_audit_log(&claims.email, "server.create", &format!("Created node {}", req.name.trim())).await;
+    state
+        .db
+        .add_audit_log(
+            &claims.email,
+            "server.create",
+            &format!("Created {} node {} ({provider})", mode, req.name.trim()),
+        )
+        .await;
 
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
             "plain_token": plain,
-            "server": { "id": id, "name": req.name.trim(), "token_prefix": prefix }
+            "server": {
+                "id": id,
+                "name": req.name.trim(),
+                "token_prefix": prefix,
+                "provider": provider,
+                "connection_mode": mode,
+                "ssh_host": ssh_host,
+            }
         })),
     ))
 }
@@ -357,6 +460,7 @@ pub async fn delete_server(
     let claims = verify_user_token(&token, &state.jwt_secret)?;
     require_admin(&claims)?;
 
+    close_ssh_socket(server_id).await;
     state.db.delete_server(server_id).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     state.db.add_audit_log(&claims.email, "server.delete", &format!("Deleted server #{server_id}")).await;
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -389,6 +493,11 @@ pub async fn server_detail(
             "name": server.name,
             "hostname": server.hostname,
             "ip_address": server.ip_address,
+            "provider": server.provider,
+            "connection_mode": server.connection_mode,
+            "ssh_host": server.ssh_host,
+            "ssh_port": server.ssh_port,
+            "ssh_user": server.ssh_user,
             "os_name": server.os_name,
             "os_version": server.os_version,
             "arch": server.arch,

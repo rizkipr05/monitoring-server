@@ -4,6 +4,7 @@ import { FleetService } from '../../services/fleet.service.js';
 import { AutomationService } from '../../services/automation.service.js';
 import { WsService } from '../../services/ws.service.js';
 import { getRoleMeta } from '../../core/service-roles.js';
+import { toastSuccess, toastWarning } from '../../core/notify.js';
 
 export function renderDashboardPage(root, { onAddHost }) {
     let ws = null;
@@ -12,6 +13,7 @@ export function renderDashboardPage(root, { onAddHost }) {
     let destroyed = false;
     let liveHistory = [];
     let cachedState = null;
+    let selectedServerId = localStorage.getItem('pn_dash_srv') || '';
 
     root.innerHTML = `
     <div class="space-y-6">
@@ -24,6 +26,9 @@ export function renderDashboardPage(root, { onAddHost }) {
                 </p>
             </div>
             <div class="flex flex-wrap items-center gap-2.5">
+                <select id="d-srv-select" class="rounded-md border border-[#1d2a44] bg-[#0a101d] px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-cyan-500/50 focus:outline-none">
+                    <option value="">Loading hosts...</option>
+                </select>
                 <span id="d-live-badge" class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-[11px] text-emerald-400">
                     <span class="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
                     <span>WS Live · 1s</span>
@@ -170,14 +175,18 @@ export function renderDashboardPage(root, { onAddHost }) {
         hostname, os, status, cpu, cpuCores, loadOne,
         memPct, memUsed, memTotal, diskPct, diskUsed, diskTotal, rx, tx, gpus,
     }) {
-        const statusOk = status && status !== 'offline';
+        const statusTone = status === 'online'
+            ? { text: 'text-emerald-400', dot: 'bg-emerald-400' }
+            : (status === 'warning'
+                ? { text: 'text-amber-400', dot: 'bg-amber-400' }
+                : { text: 'text-slate-400', dot: 'bg-slate-600' });
         root.querySelector('#d-subtitle').innerHTML = `
             <span>${escapeHtml(hostname || 'local-host')}</span>
             <span class="text-slate-600">·</span>
             <span>${escapeHtml(os || 'Linux')}</span>
             <span class="text-slate-600">·</span>
-            <span class="inline-flex items-center gap-1 ${statusOk ? 'text-emerald-400' : 'text-slate-400'}">
-                <span class="h-1.5 w-1.5 rounded-full ${statusOk ? 'bg-emerald-400' : 'bg-slate-600'}"></span>
+            <span class="inline-flex items-center gap-1 ${statusTone.text}">
+                <span class="h-1.5 w-1.5 rounded-full ${statusTone.dot}"></span>
                 ${escapeHtml(status || 'offline')}
             </span>`;
 
@@ -201,7 +210,10 @@ export function renderDashboardPage(root, { onAddHost }) {
         root.querySelector('#bar-disk').style.width = `${Math.min(100, diskPct)}%`;
         root.querySelector('#sub-disk').textContent = diskTotal ? `${formatBytes(diskUsed)} / ${formatBytes(diskTotal)}` : 'root mount';
 
-        root.querySelector('#kpi-net').textContent = formatBps(rx + tx);
+        const netTotal = rx + tx;
+        const netBar = netTotal > 0 ? Math.min(100, Math.max(6, Math.log10(netTotal / 1024 + 1) * 22)) : 0;
+        root.querySelector('#kpi-net').textContent = formatBps(netTotal);
+        root.querySelector('#bar-net').style.width = `${netBar.toFixed(1)}%`;
         root.querySelector('#sub-net').textContent = `↑ ${formatBps(tx)}  ↓ ${formatBps(rx)}`;
     }
 
@@ -401,7 +413,21 @@ export function renderDashboardPage(root, { onAddHost }) {
 
     function applyInitialPayload(data) {
         cachedState = data;
-        const primary = (data.servers || [])[0] || {};
+        const servers = data.servers || [];
+        if (!selectedServerId || !servers.some((s) => String(s.id) === String(selectedServerId))) {
+            selectedServerId = servers[0]?.id ? String(servers[0].id) : '';
+        }
+        const srvSelect = root.querySelector('#d-srv-select');
+        if (srvSelect && servers.length) {
+            srvSelect.innerHTML = servers.map((s) => `
+                <option value="${s.id}" ${String(s.id) === String(selectedServerId) ? 'selected' : ''}>
+                    ${escapeHtml(s.name)} (${escapeHtml(s.provider || 'local')}${s.ssh_host ? ' · ' + escapeHtml(s.ssh_host) : ''})
+                </option>
+            `).join('');
+        }
+
+        const primary = servers.find((s) => String(s.id) === String(selectedServerId)) || servers[0] || {};
+        const primaryContainers = (data.containers || []).filter((c) => !primary.id || String(c.server_id) === String(primary.id));
         const gpus = primary.gpus || [];
         const gpuPct = gpus[0] ? Number(gpus[0].usage_percent || 0) : 0;
 
@@ -410,7 +436,7 @@ export function renderDashboardPage(root, { onAddHost }) {
 
         updateMetricsCards({
             hostname: primary.hostname || primary.name,
-            os: primary.os,
+            os: `${primary.os || ''}${primary.provider ? ' · ' + primary.provider.toUpperCase() : ''}`,
             status: primary.status,
             cpu: Number(primary.cpu_percent || 0),
             cpuCores: primary.cpu_cores,
@@ -432,8 +458,8 @@ export function renderDashboardPage(root, { onAddHost }) {
         if (sbSub) sbSub.textContent = data.summary.active_alerts === 0 ? 'PostgreSQL · Nominal' : `${data.summary.active_alerts} active alert(s)`;
 
         renderAreaChart(liveHistory);
-        renderDonut(data.containers || [], primary.services || [], data.alerts.length);
-        renderRuntimeCards(data.containers || [], primary.services || [], primary);
+        renderDonut(primaryContainers, primary.services || [], data.alerts.length);
+        renderRuntimeCards(primaryContainers, primary.services || [], primary);
 
         const alertsWrap = root.querySelector('#d-alerts-wrap');
         if (data.alerts && data.alerts.length) {
@@ -445,6 +471,7 @@ export function renderDashboardPage(root, { onAddHost }) {
                 </div>`).join('');
             alertsWrap.querySelectorAll('.d-resolve').forEach((b) => b.addEventListener('click', async () => {
                 await AutomationService.resolveAlert(b.dataset.aid);
+                toastSuccess('Alert ditandai resolved.');
                 loadInitial();
             }));
         } else {
@@ -456,6 +483,9 @@ export function renderDashboardPage(root, { onAddHost }) {
         try {
             const msg = JSON.parse(evt.data);
             if (msg.type === 'telemetry') {
+                if (selectedServerId && String(msg.server_id) !== String(selectedServerId)) {
+                    return;
+                }
                 const badge = root.querySelector('#d-live-badge');
                 if (badge) {
                     badge.innerHTML = `<span class="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span><span>WS Live · ${escapeHtml(msg.time || 'now')}</span>`;
@@ -491,7 +521,10 @@ export function renderDashboardPage(root, { onAddHost }) {
                 });
                 if (liveHistory.length > 30) liveHistory.shift();
                 renderAreaChart(liveHistory);
-            } else if (msg.type === 'alert' || msg.type === 'container_event') {
+            } else if (msg.type === 'alert') {
+                toastWarning(msg.message || 'Alert baru terdeteksi', `${msg.server_name || 'Server'} Alert`);
+                loadInitial();
+            } else if (msg.type === 'container_event') {
                 loadInitial();
             }
         } catch {}
@@ -513,9 +546,15 @@ export function renderDashboardPage(root, { onAddHost }) {
 
     async function loadInitial() {
         try {
-            applyInitialPayload(await FleetService.overview());
+            applyInitialPayload(await FleetService.overview(selectedServerId || null));
         } catch {}
     }
+
+    root.querySelector('#d-srv-select')?.addEventListener('change', (e) => {
+        selectedServerId = e.target.value;
+        localStorage.setItem('pn_dash_srv', selectedServerId);
+        loadInitial();
+    });
 
     loadInitial();
     connectWs();

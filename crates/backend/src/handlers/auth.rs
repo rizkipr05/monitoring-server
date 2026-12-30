@@ -82,7 +82,7 @@ pub async fn register(
         .map_err(|s| (s, Json(serde_json::json!({"error": "Hash error"}))))?;
 
     let existing = state.db.list_users().await.unwrap_or_default();
-    let role = if existing.is_empty() { "admin" } else { "viewer" };
+    let role = if existing.is_empty() { "admin" } else { "operator" };
 
     let uid = state
         .db
@@ -123,6 +123,14 @@ pub async fn list_users(
     Ok(Json(serde_json::json!({ "users": users })))
 }
 
+fn normalize_user_role(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("admin") {
+        "admin"
+    } else {
+        "operator"
+    }
+}
+
 pub async fn create_user(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -132,14 +140,15 @@ pub async fn create_user(
     let claims = verify_user_token(&token, &state.jwt_secret)?;
     require_admin(&claims)?;
 
+    let role = normalize_user_role(&req.role);
     let hash = hash_password(&req.password)?;
     let id = state
         .db
-        .create_user(req.name.trim(), req.email.trim(), &hash, req.role.trim())
+        .create_user(req.name.trim(), req.email.trim(), &hash, role)
         .await
         .map_err(|_| StatusCode::CONFLICT)?;
-    state.db.add_audit_log(&claims.email, "user.create", req.email.trim()).await;
-    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+    state.db.add_audit_log(&claims.email, "user.create", &format!("{} ({role})", req.email.trim())).await;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id, "role": role })))
 }
 
 pub async fn update_user(
@@ -152,7 +161,25 @@ pub async fn update_user(
     let claims = verify_user_token(&token, &state.jwt_secret)?;
     require_admin(&claims)?;
 
-    state.db.update_user_role(id, &req.role, req.is_active).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    state.db.add_audit_log(&claims.email, "user.update", &format!("Updated user #{id} -> {}", req.role)).await;
+    let role = normalize_user_role(&req.role);
+    state.db.update_user_role(id, role, req.is_active).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.db.add_audit_log(&claims.email, "user.update", &format!("Updated user #{id} -> {role}")).await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let token = extract_bearer(&headers, None).ok_or((StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Unauthorized"}))))?;
+    let claims = verify_user_token(&token, &state.jwt_secret).map_err(|s| (s, Json(serde_json::json!({"error": "Invalid token"}))))?;
+    require_admin(&claims).map_err(|s| (s, Json(serde_json::json!({"error": "Admin only"}))))?;
+
+    if claims.sub == id {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Tidak dapat menghapus akun yang sedang login"}))));
+    }
+    state.db.delete_user(id).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "Database error"}))))?;
+    state.db.add_audit_log(&claims.email, "user.delete", &format!("Deleted user #{id}")).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }

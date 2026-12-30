@@ -1,5 +1,6 @@
 use pulsenode_shared::{
-    parse_compose_labels, parse_docker_stats_lines, resolve_container_action_args, ContainerSummary,
+    normalize_container_name, parse_compose_labels, parse_docker_stats_lines,
+    resolve_container_action_args, ContainerSummary,
 };
 use tokio::process::Command;
 
@@ -101,7 +102,8 @@ async fn query_cli_containers(bin: &str) -> Vec<ContainerSummary> {
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .map(|v| {
             let id: String = v.get("ID").or_else(|| v.get("Id")).and_then(|x| x.as_str()).unwrap_or("").chars().take(12).collect();
-            let name = v.get("Names").and_then(|x| x.as_str()).unwrap_or("unnamed").trim_start_matches('/').to_string();
+            let raw_name = v.get("Names").and_then(|x| x.as_str()).unwrap_or("unnamed").trim_start_matches('/').to_string();
+            let name = normalize_container_name(&raw_name);
             let image = v.get("Image").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let state = v.get("State").and_then(|x| x.as_str()).unwrap_or("unknown").to_lowercase();
             let status = v.get("Status").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -113,7 +115,10 @@ async fn query_cli_containers(bin: &str) -> Vec<ContainerSummary> {
             };
             let labels_raw = v.get("Labels").and_then(|x| x.as_str()).unwrap_or("");
             let (project, compose_service) = parse_compose_labels(labels_raw);
-            let st = stats_map.get(&id).or_else(|| stats_map.get(&name));
+            let st = stats_map
+                .get(&id)
+                .or_else(|| stats_map.get(&name))
+                .or_else(|| stats_map.get(&raw_name));
             ContainerSummary {
                 id,
                 name,

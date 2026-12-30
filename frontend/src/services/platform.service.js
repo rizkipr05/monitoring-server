@@ -10,14 +10,8 @@ export const PlatformService = {
     updateUser(id, payload) {
         return api(`/api/v1/users/${id}`, { method: 'PATCH', body: payload });
     },
-    listRegistries() {
-        return api('/api/v1/registries');
-    },
-    createRegistry(payload) {
-        return api('/api/v1/registries', { method: 'POST', body: payload });
-    },
-    deleteRegistry(id) {
-        return api(`/api/v1/registries/${id}`, { method: 'DELETE' });
+    deleteUser(id) {
+        return api(`/api/v1/users/${id}`, { method: 'DELETE' });
     },
     auditLogs() {
         return api('/api/v1/audit-logs');

@@ -1,6 +1,6 @@
 use pulsenode_shared::{
-    parse_compose_labels, parse_docker_stats_lines, resolve_container_action_args,
-    ContainerLiveStats, ContainerSummary,
+    normalize_container_name, parse_compose_labels, parse_docker_stats_lines,
+    resolve_container_action_args, ContainerLiveStats, ContainerSummary,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -121,12 +121,13 @@ async fn query_runtime(
                 .chars()
                 .take(12)
                 .collect();
-            let name = v
+            let raw_name = v
                 .get("Names")
                 .and_then(|x| x.as_str())
                 .unwrap_or("unnamed")
                 .trim_start_matches('/')
                 .to_string();
+            let name = normalize_container_name(&raw_name);
             let image = v.get("Image").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let state = v
                 .get("State")
@@ -143,7 +144,10 @@ async fn query_runtime(
 
             let labels_raw = v.get("Labels").and_then(|x| x.as_str()).unwrap_or("");
             let (project, compose_service) = parse_compose_labels(labels_raw);
-            let st = stats_map.get(&id).or_else(|| stats_map.get(&name));
+            let st = stats_map
+                .get(&id)
+                .or_else(|| stats_map.get(&name))
+                .or_else(|| stats_map.get(&raw_name));
 
             ContainerSummary {
                 id,

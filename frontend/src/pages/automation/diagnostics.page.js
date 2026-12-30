@@ -1,5 +1,6 @@
 import { isOperatorOrAbove } from '../../core/api.js';
 import { escapeHtml } from '../../core/format.js';
+import { toastSuccess } from '../../core/notify.js';
 import { AutomationService } from '../../services/automation.service.js';
 
 export function renderDiagnosticsPage(root) {
@@ -35,6 +36,7 @@ export function renderDiagnosticsPage(root) {
             root.querySelectorAll('.dg-run').forEach((btn) => btn.addEventListener('click', async () => {
                 btn.textContent = 'Running...';
                 await AutomationService.runDiagnostics(btn.dataset.sid);
+                toastSuccess('Diagnostik server selesai dijalankan.');
                 load();
             }));
 

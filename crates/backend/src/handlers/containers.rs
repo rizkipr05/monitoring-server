@@ -259,6 +259,7 @@ pub async fn container_action(
     require_operator(&claims)?;
 
     let runtime = query.runtime.unwrap_or_else(|| "docker".to_string());
+    let server = state.db.find_server_by_id(server_id).await.ok().flatten();
     let result = if state.has_agent(server_id).await {
         let req_id = Uuid::new_v4().to_string();
         match state.send_agent_rpc(
@@ -275,6 +276,9 @@ pub async fn container_action(
             Ok(_) => Err("Unexpected RPC response".into()),
             Err(e) => Err(e),
         }
+    } else if server.as_ref().map(|s| s.connection_mode == "ssh").unwrap_or(false) {
+        let srv = server.unwrap();
+        crate::services::ssh_manager::run_ssh_container_action(&srv, &state.jwt_secret, &runtime, &container_id, &action).await
     } else {
         run_local_container_action(&runtime, &container_id, &action).await
     };
@@ -307,6 +311,7 @@ pub async fn container_logs(
     let runtime = query.runtime.unwrap_or_else(|| "docker".to_string());
     let tail = query.tail.unwrap_or(100);
     let filter = query.q.unwrap_or_default().to_lowercase();
+    let server = state.db.find_server_by_id(server_id).await.ok().flatten();
 
     let lines = if state.has_agent(server_id).await {
         let req_id = Uuid::new_v4().to_string();
@@ -319,6 +324,12 @@ pub async fn container_logs(
             Ok(AgentRpcResponse::ContainerLogsResult { error, .. }) => return Ok(Json(serde_json::json!({ "ok": false, "lines": [], "error": error }))),
             Err(e) => return Ok(Json(serde_json::json!({ "ok": false, "lines": [], "error": e }))),
             _ => Vec::new(),
+        }
+    } else if server.as_ref().map(|s| s.connection_mode == "ssh").unwrap_or(false) {
+        let srv = server.unwrap();
+        match crate::services::ssh_manager::fetch_ssh_container_logs(&srv, &state.jwt_secret, &runtime, &container_id, tail).await {
+            Ok(l) => l,
+            Err(e) => return Ok(Json(serde_json::json!({ "ok": false, "lines": [], "error": e }))),
         }
     } else {
         match fetch_local_container_logs(&runtime, &container_id, tail).await {
